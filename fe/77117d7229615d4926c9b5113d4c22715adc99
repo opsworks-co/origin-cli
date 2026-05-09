@@ -1,0 +1,17 @@
+{
+  "origin": {
+    "version": 1,
+    "sessionId": "12f6afcb-daac-4859-91da-4c3a1ea27506",
+    "model": "claude-opus-4-7",
+    "agent": "claude-code",
+    "promptCount": 1,
+    "promptSummary": "pull the latest updates for all repos",
+    "tokensUsed": 1271,
+    "costUsd": 16.5088,
+    "durationMs": 79157,
+    "linesAdded": 453,
+    "linesRemoved": 16,
+    "originUrl": "https://getorigin.io/sessions/12f6afcb-daac-4859-91da-4c3a1ea27506",
+    "timestamp": "2026-05-09T00:29:22.832Z"
+  }
+}
