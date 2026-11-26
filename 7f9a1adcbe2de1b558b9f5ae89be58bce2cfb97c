@@ -139,6 +139,21 @@
       "linesRemoved": 0,
       "openTodos": [],
       "promptTextWithheld": true
+    },
+    {
+      "sessionId": "bc66167b-cda5-405f-a379-5f2f2f0f176c",
+      "agentSlug": "claude-code",
+      "model": "claude",
+      "startedAt": "2026-11-26T00:56:51.873Z",
+      "endedAt": "2026-11-26T02:30:52.803Z",
+      "branch": "chore/cli-release-bump",
+      "summary": "**Origin memory check:** `origin context memory` returned nothing from the parent dir (not a git root there); the feature lives in the `todo-quality-gate` worktree. Nothing in the digest bears on this question, so I answered from the runner source directly.\n\nShort answer: **No — the runner should not (and does not) ship a GitHub/GitLab token baked into the setup command. It fetches an ephemeral, per-repo read token on demand at clone/fetch time — but only for repos Origin itself can already read...",
+      "filesChanged": [],
+      "promptCount": 1,
+      "linesAdded": 0,
+      "linesRemoved": 0,
+      "openTodos": [],
+      "promptTextWithheld": true
     }
   ],
   "commits": [],
