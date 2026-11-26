@@ -154,6 +154,21 @@
       "linesRemoved": 0,
       "openTodos": [],
       "promptTextWithheld": true
+    },
+    {
+      "sessionId": "cdf2276f-e2a4-4bea-a35c-609f6a6a3f8b",
+      "agentSlug": "claude-code",
+      "model": "claude",
+      "startedAt": "2026-11-26T00:49:58.524Z",
+      "endedAt": "2026-11-26T02:58:05.281Z",
+      "branch": "worktree-agents-catalog-views",
+      "summary": "Opened [opsworks-co/origin#3418](https://github.com/opsworks-co/origin/pull/3418) with the full change on branch `worktree-agents-catalog-views`.\n\n- **In the PR:** the Squares (default) / Cards / List view switcher and non-API-key Sign in surfaced across all three views.\n- **CI/merge:** checks are still registering; merge is BLOCKED by `main`'s required `origin/ai-governance` check, which never auto-posts — that's the normal gate for this repo, not a problem with the branch.\n- **One fix along th...",
+      "filesChanged": [],
+      "promptCount": 2,
+      "linesAdded": 370,
+      "linesRemoved": 57,
+      "openTodos": [],
+      "promptTextWithheld": true
     }
   ],
   "commits": [],
