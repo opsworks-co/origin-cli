@@ -33,6 +33,10 @@ import { gitOrNull } from '../utils/exec.js';
 import { samePath } from '../paths.js';
 
 export const MAX_TODO_CHARS = 500;
+/** A task card's body: long enough to say what, where and done-when; short enough for the note. */
+export const MIN_TODO_DESCRIPTION_CHARS = 60;
+export const MAX_TODO_DESCRIPTION_CHARS = 4000;
+const TODO_TYPES = ['bug', 'feature', 'task', 'chore'];
 export const MAX_DECISION_CHARS = 1000;
 /** Per session. The marker path keeps 8 decisions per entry; this matches it. */
 export const MAX_RECORDED_DECISIONS = 8;
@@ -116,9 +120,29 @@ function sessionRefusal(r: { reason: 'none' | 'ambiguous'; count: number }, what
 
 // ─── add_todo ────────────────────────────────────────────────────────────────
 
-export function addTodoTool(args: { text?: unknown; repo_path?: unknown }): { id: string; text: string; existing: boolean; travels: boolean; note?: string } | Refusal {
-  const text = typeof args.text === 'string' ? args.text.trim() : '';
+/** A TODO's leading priority tag — `P2 …`, `[P1] …`, `P3: …` (the server's todoPriority). */
+const PRIORITY_TAG_RE = /^\[?P[1-4]\]?(?:\s*[:—–-]\s*|\s+)\S/i;
+
+export function addTodoTool(args: { text?: unknown; priority?: unknown; description?: unknown; type?: unknown; repo_path?: unknown }): { id: string; text: string; description?: string; type?: string; existing: boolean; travels: boolean; note?: string } | Refusal {
+  let text = typeof args.text === 'string' ? args.text.trim() : '';
   if (!text) return { error: 'text is required' };
+  // The priority rides at the head of the text — the form [Origin: Open] uses —
+  // so it travels in the note and the issue takes it. A text already tagged wins.
+  if (args.priority !== undefined && args.priority !== null) {
+    const p = Number(args.priority);
+    if (!Number.isInteger(p) || p < 1 || p > 4) return { error: 'priority must be 1 (critical), 2 (high), 3 (normal) or 4 (low)' };
+    if (!PRIORITY_TAG_RE.test(text)) text = `P${p} ${text}`;
+  }
+  // The card's body. A bare title is what made the Issues tab a list of
+  // orphan sentences: whoever picks the task up has to rediscover it.
+  const description = typeof args.description === 'string' ? args.description.trim() : '';
+  if (description.length < MIN_TODO_DESCRIPTION_CHARS) {
+    return { error: `description is required (at least ${MIN_TODO_DESCRIPTION_CHARS} characters): what is wrong or wanted and why, where it is (files, functions, PR), and how to tell it is done` };
+  }
+  if (description.length > MAX_TODO_DESCRIPTION_CHARS) return { error: `description is ${description.length} characters; keep it under ${MAX_TODO_DESCRIPTION_CHARS}` };
+  const type = typeof args.type === 'string' && args.type.trim() ? args.type.trim().toLowerCase() : '';
+  if (type && !TODO_TYPES.includes(type)) return { error: `type must be one of ${TODO_TYPES.join(', ')}` };
+  const card = { description, ...(type ? { type } : {}) };
   if (text.length > MAX_TODO_CHARS) return { error: `text is ${text.length} characters; keep a TODO under ${MAX_TODO_CHARS}` };
   const repo = resolveRepo(args.repo_path);
   if ('error' in repo) return repo;
@@ -129,18 +153,18 @@ export function addTodoTool(args: { text?: unknown; repo_path?: unknown }): { id
     const same = getOpenTodos(repo.repoRoot).find((t) => todoClosureKey(t.text) === key);
     if (same) return { id: same.id, text: same.text, existing: true, ...travels(repo.repoRoot) };
 
-    const item = addManualTodo(text, repo.repoRoot);
+    const item = addManualTodo(text, repo.repoRoot, card);
     // addManualTodo never fails on the note write — the local store is its
     // fallback. An agent needs to know whether the TODO actually reached the
     // repo, because the local store is invisible to every other clone.
     const inNote = readManualTodos(repo.repoRoot).some((m) => m.key === key);
     if (!inNote) {
       return {
-        id: item.id, text: item.text, existing: false, travels: false,
+        id: item.id, text: item.text, ...card, existing: false, travels: false,
         note: 'saved to this machine\'s TODO store only — the repo memory note could not be written',
       };
     }
-    return { id: item.id, text: item.text, existing: false, ...travels(repo.repoRoot) };
+    return { id: item.id, text: item.text, ...card, existing: false, ...travels(repo.repoRoot) };
   } catch (err: any) {
     return { error: `could not record the TODO: ${err?.message || err}` };
   }

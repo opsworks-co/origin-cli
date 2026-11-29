@@ -54,6 +54,7 @@ import { newCaptureStamp } from './capture-stamp.js';
 import { assignTurnIds } from './transcript-watch.js';
 import { ensureInProcessJournal, stopJournalWatcher, applyLedgerToProducerRows } from './ledger-producer.js';
 import { sessionTagFor } from './session-state.js';
+import { codexWatchStateDir } from './checkout-contention.js';
 import { loadConfig, loadAgentConfig } from './config.js';
 import { debugLog, logSkipOnce } from './debug-log.js';
 import { isCliDaemon, isOwnDaemonAlive, signalOwnDaemon } from './utils/signal-own-daemon.js';
@@ -129,7 +130,8 @@ export function codexSessionsDir(): string {
 }
 
 export function watchStateDir(): string {
-  return path.join(os.homedir(), '.origin', 'codex-watch');
+  // Rival detection reads threads from here too (checkout-contention.ts).
+  return codexWatchStateDir();
 }
 
 export function watchPidFile(): string {

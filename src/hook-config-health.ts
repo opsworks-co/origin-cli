@@ -50,6 +50,14 @@ export type HookConfigState =
   /** Origin was never installed here. Not ours to write. */
   | 'absent';
 
+/** A spec with its key path resolved for one install base. */
+export type ResolvedHookConfigSpec = Omit<HookConfigSpec, 'at'> & { at: string[] };
+
+/** The spec as it applies at `basePath` (its `at` may depend on the base). */
+export function resolveHookConfigSpec(spec: HookConfigSpec, basePath: string): ResolvedHookConfigSpec {
+  return { ...spec, at: typeof spec.at === 'function' ? spec.at(basePath) : spec.at };
+}
+
 export interface HookConfigReport {
   agent: AgentType;
   agentName: string;
@@ -60,7 +68,7 @@ export interface HookConfigReport {
   state: HookConfigState;
   /** For a drifted config, what differs. */
   detail?: string;
-  spec: HookConfigSpec;
+  spec: ResolvedHookConfigSpec;
   basePath: string;
 }
 
@@ -139,7 +147,7 @@ function canonical(value: any): string {
  * rejects the whole file over an unknown event name — so they must read as
  * drift, not as "matching", and the repair below sweeps them.
  */
-function observedRegion(spec: HookConfigSpec, doc: any): any {
+function observedRegion(spec: ResolvedHookConfigSpec, doc: any): any {
   if (spec.mode === 'owned') return valueAt(doc, spec.at);
 
   const container = valueAt(doc, spec.at);
@@ -165,7 +173,7 @@ function observedRegion(spec: HookConfigSpec, doc: any): any {
  * an `owned` region they're the keys of the block Origin owns — which for
  * Antigravity is again the event names, the useful thing to print.
  */
-function describeDrift(spec: HookConfigSpec, observed: any): string | undefined {
+function describeDrift(spec: ResolvedHookConfigSpec, observed: any): string | undefined {
   const expected = spec.expected();
   if (!expected || typeof expected !== 'object' || Array.isArray(expected)) return undefined;
   if (!observed || typeof observed !== 'object' || Array.isArray(observed)) return undefined;
@@ -178,7 +186,23 @@ function describeDrift(spec: HookConfigSpec, observed: any): string | undefined 
 
 // ─── Checking ─────────────────────────────────────────────────────────────
 
-export function checkHookConfig(spec: HookConfigSpec, basePath: string): HookConfigReport {
+export function checkHookConfig(rawSpec: HookConfigSpec, basePath: string): HookConfigReport {
+  const report = checkCurrentLocation(resolveHookConfigSpec(rawSpec, basePath), basePath);
+  if (report.state !== 'absent') return report;
+  // Not at the current location, but Origin's entries sit in a file this agent
+  // no longer reads: installed, and not firing. Stale, so a repair moves them.
+  const legacy = rawSpec.legacyFilePath?.(basePath);
+  if (legacy) {
+    try {
+      if (ORIGIN_HOOK_COMMAND_TAIL.test(fs.readFileSync(legacy, 'utf-8'))) {
+        return { ...report, state: 'stale', detail: `installed in ${legacy.replace(os.homedir(), '~')}, which ${report.agentName} does not read` };
+      }
+    } catch { /* no legacy file */ }
+  }
+  return report;
+}
+
+function checkCurrentLocation(spec: ResolvedHookConfigSpec, basePath: string): HookConfigReport {
   const file = spec.filePath(basePath);
   const base: Omit<HookConfigReport, 'state'> = {
     agent: spec.agent,

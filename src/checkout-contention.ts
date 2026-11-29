@@ -19,7 +19,9 @@
 // already running in a directory of the user's choosing, and a hook cannot
 // relocate it.
 import fs from 'fs';
-import { listActiveSessions, type SessionState } from './session-state.js';
+import os from 'os';
+import path from 'path';
+import { listActiveSessions, sessionTagFor, type SessionState } from './session-state.js';
 import { samePath } from './paths.js';
 
 export interface ContentionPeer {
@@ -201,12 +203,93 @@ export function detectContention(
  * permanently ineligible for journal capture.
  */
 export function detectLiveContention(
-  self: Pick<SessionState, 'sessionId'> & { currentTurnStartedAt?: number },
+  self: Pick<SessionState, 'sessionId'> & { sessionTag?: string; currentTurnStartedAt?: number },
   workTree: string,
   sessions: readonly SessionState[] = listActiveSessions(workTree),
   now: number = Date.now(),
 ): ContentionReport {
-  return detectContention(self, workTree, peerSessionsFrom(sessions), now, self.currentTurnStartedAt);
+  return detectContention(self, workTree, livePeers(workTree, sessions, self.sessionTag), now, self.currentTurnStartedAt);
+}
+
+/**
+ * Every possible rival in `workTree`: the listed hook sessions, plus the Codex
+ * daemon's threads that no listed session already stands for. `selfTag` is the
+ * asking session's journal tag, so its own thread is not its rival.
+ */
+export function livePeers(workTree: string, sessions: readonly SessionState[], selfTag?: string): PeerSession[] {
+  return [
+    ...peerSessionsFrom(sessions),
+    ...codexThreadPeers(workTree, {
+      sessionIds: sessions.map((s) => s.sessionId),
+      tags: [selfTag, ...sessions.map((s) => s.sessionTag)],
+    }),
+  ];
+}
+
+/** Where the Codex daemon keeps each thread's state — codex-watch.ts reads it from here. */
+export function codexWatchStateDir(): string {
+  return path.join(os.homedir(), '.origin', 'codex-watch');
+}
+
+/**
+ * The Codex daemon's running threads in `workTree`, as peers.
+ *
+ * The daemon writes no session state file into the git dir — it keeps each
+ * thread in `~/.origin/codex-watch/<threadId>.json` — so listActiveSessions
+ * never lists it. Two threads sharing a checkout, or a hook session sharing one
+ * with a thread, each took the tree for their own and claimed the other's
+ * writes through the ledger.
+ *
+ * A thread whose tag or session id is in `skip` is left out: that is the asker
+ * itself, or a Codex build whose hooks fire and already listed it. The daemon
+ * records no turn close, so a thread is never idle (`idleSinceMs` unset): it
+ * stays a rival until PEER_ACTIVE_WINDOW_MS after its last prompt or rollout
+ * write.
+ */
+export function codexThreadPeers(
+  workTree: string,
+  skip: { sessionIds?: Iterable<string | undefined>; tags?: Iterable<string | undefined> } = {},
+  dir: string = codexWatchStateDir(),
+): PeerSession[] {
+  if (!workTree) return [];
+  const skipIds = new Set([...(skip.sessionIds || [])].filter(Boolean));
+  const skipTags = new Set([...(skip.tags || [])].filter(Boolean));
+  let entries: string[];
+  try { entries = fs.readdirSync(dir).filter((e) => e.endsWith('.json')); } catch { return []; }
+  const out: PeerSession[] = [];
+  for (const entry of entries) {
+    let t: Record<string, unknown>;
+    try { t = JSON.parse(fs.readFileSync(path.join(dir, entry), 'utf-8')); } catch { continue; }
+    if (!t || typeof t !== 'object' || typeof t.threadId !== 'string') continue;
+    if (t.status !== 'RUNNING' || typeof t.sessionId !== 'string' || !t.sessionId) continue;
+    const workRoot = typeof t.workRoot === 'string' ? t.workRoot : '';
+    if (!workRoot || !samePath(workRoot, workTree)) continue;
+    // codexJournalTag(threadId): the tag a hook-fired build of the same thread uses.
+    const tag = sessionTagFor(undefined, t.threadId);
+    if (skipTags.has(tag) || skipIds.has(t.sessionId)) continue;
+    const seen: number[] = [];
+    const note = (v: unknown) => {
+      const ms = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
+      if (Number.isFinite(ms) && ms > 0) seen.push(ms);
+    };
+    note(t.lastRolloutMtime);
+    if (Array.isArray(t.promptShadows)) {
+      for (const s of t.promptShadows as Array<{ capturedAt?: unknown; promptStartedAt?: unknown } | null>) {
+        note(s?.capturedAt);
+        note(s?.promptStartedAt);
+      }
+    }
+    out.push({
+      sessionId: t.sessionId,
+      agentSlug: 'codex',
+      repoPath: workRoot,
+      lastCwd: workRoot,
+      status: 'RUNNING',
+      lastSeenMs: seen.length ? Math.max(...seen) : undefined,
+      neverRanATurn: t.promptCount === 0,
+    });
+  }
+  return out;
 }
 
 /** The contention view of each listed session's state. */

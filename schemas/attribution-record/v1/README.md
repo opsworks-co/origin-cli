@@ -57,6 +57,8 @@ A consumer can implement a reader from this document and the schema alone.
 | `examples/valid/two-contributions.json` | One revision, two sessions: revision totals once, session totals per contribution. |
 | `examples/valid/long-session-subset.json` | A 40-prompt session of which only iterations 17 and 18 went into this revision. |
 | `examples/valid/line-level.json` | A line-level record; ranges point at the contributing iteration that produced them. |
+| `examples/valid/line-level-hg.json` | A line-level Mercurial record as the Origin CLI writes it: no `session.iterations`, so no range carries `iteration_index` (S5). |
+| `examples/valid/line-level-svn.json` | The same for Subversion; paths are relative to the repository root (`trunk/…`), not to a working copy. |
 | `examples/valid/mixed-line-and-commit.json` | A line-level record in which one contribution has line claims and the other stays commit-level. |
 | `examples/invalid/*.json` | One record per rule that must be rejected; the file name names the rule. Most fail the JSON Schema. Seven pass it and fail a semantic rule: `duplicate-iteration-index.json` and `duplicate-session-iteration-index.json` (S1; the second also breaks S2), `duplicate-session-id.json` (S2), `prompt-uri-index-mismatch.json` (S3), `line-range-inverted.json` (S4), `line-range-unknown-iteration.json` (S5), `iteration-index-beyond-prompt-count.json` (S6). |
 
@@ -338,7 +340,7 @@ Range (items of `ranges`):
 | `end_line` | integer ≥ 1 | yes | Last line of the range, 1-based, inclusive. `start_line <= end_line` (semantic rule S4); a one-line range has both equal. |
 | `iteration_index` | integer ≥ 0 | no | The contributing iteration that produced these lines. It must name an entry of the **same** contribution's `session.iterations` (semantic rule S5). Absent: the contribution is known, but not the prompt; a writer must not fill in a guess. |
 
-Line numbers refer to the file content at this revision. `files` has 1–1000
+Line numbers refer to the file content at this revision. A path is relative to the repository root — for `svn`, the root of the Subversion repository (`trunk/src/a.py`), not of a working copy checked out from a subdirectory. `files` has 1–1000
 entries; an empty `files` or `ranges` array is invalid, because a line-level
 contribution that claims no lines is not line-level.
 

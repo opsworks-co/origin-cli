@@ -30,6 +30,8 @@ import { listSnapshots } from '../snapshot.js';
 import { lookupSessionsForGitHook } from './post-commit.js';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
+import path from 'path';
+import { gitDetailed } from '../../utils/exec.js';
 import { fenceJournal } from '../../write-journal-watch.js';
 import { RECENCY_TIEBREAK_MARGIN_MS, inFlightEditedFiles, listSessionsForGitHook, loneSessionMayOwnCommit, safePgrep, sameDir, worksInAnotherTree } from '../hooks.js';
 
@@ -1616,9 +1618,21 @@ export async function handlePrePush(): Promise<void> {
   const publishStart = Date.now();
   const budgetLeft = () => Math.max(0, PRE_PUSH_PUBLISH_BUDGET_MS - (Date.now() - publishStart));
   const extraRefs: PrePushRef[] = [];
+  // OR-108 (D1): refresh which RhodeCode hosts govern prompts (stale cache
+  // only, short bound) before deciding what may go to this remote.
+  if (connected) {
+    try {
+      const gov = await import('../../rhodecode-governance.js');
+      await gov.refreshRhodeCodeGovernance({ fetchHosts: (ms) => api.rhodeCodeGovernance(ms), timeoutMs: Math.min(2_000, budgetLeft()) });
+    } catch { /* the cached answer (and its latch) stands */ }
+  }
   const sessionsTarget = sessionBranchPushTarget(repoPath, config, 'pre-push');
   if (!sessionsTarget) {
     debugLog('pre-push', 'SKIP origin-sessions push: not allowed by the publication policy');
+    try {
+      const { isGovernedRemote } = await import('../../rhodecode-governance.js');
+      if (originRemote && isGovernedRemote(repoPath)) noteGovernedSessionsOnce(repoPath);
+    } catch { /* a hint only */ }
   } else if (sessionsTarget.kind === 'snapshot') {
     // A different destination — its own push, inside the same budget.
     const pushed = pushSessionBranchTo(repoPath, sessionsTarget, { timeoutMs: budgetLeft() });
@@ -1667,4 +1681,20 @@ export async function handlePrePush(): Promise<void> {
   }
 
   debugLog('pre-push', '=== GIT HOOK COMPLETE ===');
+}
+
+/**
+ * OR-108 (D4): say once per repository why origin-sessions does not go to a
+ * RhodeCode-governed remote. Remembered in <git-common-dir>/origin/.
+ */
+function noteGovernedSessionsOnce(repoPath: string): void {
+  try {
+    const common = gitDetailed(['rev-parse', '--git-common-dir'], { cwd: repoPath, timeoutMs: 5_000 });
+    if (common.status !== 0 || !common.stdout.trim()) return;
+    const marker = path.join(path.resolve(repoPath, common.stdout.trim()), 'origin', 'governed-sessions-hint');
+    if (fs.existsSync(marker)) return;
+    console.error('\n  Origin: origin-sessions is not published to RhodeCode-governed remotes; prompts stay in Origin behind the prompt grant.\n');
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, new Date().toISOString() + '\n');
+  } catch { /* a hint only */ }
 }

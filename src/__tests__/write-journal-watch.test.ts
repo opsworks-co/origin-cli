@@ -21,6 +21,15 @@ describe('isJournalIgnored', () => {
     }
   });
 
+  it('excludes .hg and .svn metadata but keeps Mercurial project files (OR-70 R11)', () => {
+    for (const p of ['.hg', '.hg/dirstate', '.hg/store/00changelog.i', '.hg/cache/branch2', 'sub/.hg/x', '.svn/wc.db', 'a/.svn/pristine/x']) {
+      expect(isJournalIgnored(p), p).toBe(true);
+    }
+    for (const p of ['.hgignore', '.hgtags', '.hgsub', 'a/.hgkeep', '.svnignore-notes.md']) {
+      expect(isJournalIgnored(p), p).toBe(false);
+    }
+  });
+
   it('excludes build churn and Origin\'s own managed files', () => {
     expect(isJournalIgnored('node_modules/x/index.js')).toBe(true);
     expect(isJournalIgnored('CLAUDE.md')).toBe(true);

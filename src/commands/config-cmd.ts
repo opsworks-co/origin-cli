@@ -31,6 +31,7 @@ const KEY_ALIASES: Record<string, string> = {
   'agent-slugs': 'agentSlugs',
   'auto-snapshot': 'autoSnapshot',
   'desktop-notifications': 'desktopNotifications',
+  'session-link': 'sessionLink',
   'sign-snapshots': 'signSnapshots',
   'anthropic-api-key': 'anthropicApiKey',
 };
@@ -53,7 +54,7 @@ const CONFIG_KEYS: Record<string, { type: 'string' | 'boolean' | 'enum' | 'map';
   commitLinking:   { type: 'enum',    values: ['always', 'prompt', 'never'], description: 'When to add Origin-Session trailers to commits' },
   pushStrategy:    { type: 'enum',    values: ['auto', 'prompt', 'false'], description: 'When to push origin-sessions branch' },
   telemetry:       { type: 'boolean', description: 'Enable anonymous telemetry (opt-in)' },
-  autoUpdate:      { type: 'boolean', description: 'Tell you after a command when a newer CLI is out (default: on)' },
+  autoUpdate:      { type: 'boolean', description: 'Tell you after a command when a newer CLI is out, and let a runner on this machine upgrade itself (default: on)' },
   secretRedaction: { type: 'boolean', description: 'Redact secrets before sending to API' },
   snapshotRepo:  { type: 'string',  description: 'External git remote URL for session data (origin-sessions branch)' },
   sessionBackend:  { type: 'enum',    values: ['branch', 'refs'], description: 'Session storage: one ref per session (default, no write contention), or the legacy shared origin-sessions branch' },
@@ -67,6 +68,7 @@ const CONFIG_KEYS: Record<string, { type: 'string' | 'boolean' | 'enum' | 'map';
   memoryUpdate:    { type: 'enum',    values: ['session-end', 'commit', 'both'], description: 'When to refresh cross-session memory: at session end (default), on every commit, or both' },
   memorySummary:   { type: 'enum',    values: ['heuristic', 'llm'], description: 'How memory summaries are written: heuristic (default) or llm (synthesize a one-line summary via your Anthropic key)' },
   desktopNotifications: { type: 'boolean', description: 'Native desktop notifications when an agent waits for you or finishes a turn with new commits (default: off)' },
+  sessionLink: { type: 'boolean', description: 'Print a link to the session page in the terminal when an agent turn changes files or commits (default: on)' },
 };
 
 /**

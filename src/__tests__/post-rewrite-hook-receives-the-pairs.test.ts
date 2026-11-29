@@ -100,12 +100,23 @@ describe.skipIf(isWindows)('the installed post-rewrite hook delivers git\'s pair
     fs.writeFileSync(hookPath, src.slice(0, start) + `ORIGIN_BIN="${bin}"` + src.slice(end + '\nfi'.length));
     fs.chmodSync(hookPath, '755');
   }
+  /**
+   * Waits for the backgrounded CLI's file (written atomically: .tmp, then mv).
+   * 30 s is an upper bound for a loaded full suite — it returns as soon as the
+   * file is there.
+   */
   async function received(out: string): Promise<string> {
-    for (let i = 0; i < 100 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 50));
+    const deadline = Date.now() + 30_000;
+    while (!fs.existsSync(out) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     return fs.existsSync(out) ? fs.readFileSync(out, 'utf-8') : '<the CLI never ran>';
   }
+  // Upper bound only; under a parallel full suite 15 s was not enough.
   const runHook = (hookPath: string, cwd: string) =>
-    spawnSync(hookPath, ['rebase'], { input: PAIRS, cwd, encoding: 'utf-8', timeout: 15_000 });
+    spawnSync(hookPath, ['rebase'], { input: PAIRS, cwd, encoding: 'utf-8', timeout: 60_000 });
+  // runHook (60 s) + up to two received() waits (30 s each).
+  const HOOK_TEST_TIMEOUT = 120_000;
+  // received() (30 s) + the git commands around it.
+  const AMEND_TEST_TIMEOUT = 60_000;
 
   it('THE BUG: the script as installed since #703 hands the CLI an empty stdin', async () => {
     const out = path.join(dir, 'got-old');
@@ -114,7 +125,7 @@ describe.skipIf(isWindows)('the installed post-rewrite hook delivers git\'s pair
     fs.chmodSync(hook, '755');
     expect(runHook(hook, dir).status).toBe(0);
     expect(await received(out)).toBe('');
-  });
+  }, HOOK_TEST_TIMEOUT);
 
   it('the generated global hook pipes the pairs into the backgrounded CLI', async () => {
     const out = path.join(dir, 'got');
@@ -123,7 +134,7 @@ describe.skipIf(isWindows)('the installed post-rewrite hook delivers git\'s pair
     patchOriginBin(hook, fakeOrigin(out));
     expect(runHook(hook, dir).status).toBe(0);
     expect(await received(out)).toBe(PAIRS);
-  });
+  }, HOOK_TEST_TIMEOUT);
 
   it('…and the repo\'s own chained hook still gets them, though stdin was already read', async () => {
     const repo = path.join(dir, 'repo');
@@ -141,7 +152,7 @@ describe.skipIf(isWindows)('the installed post-rewrite hook delivers git\'s pair
     expect(runHook(path.join(hooks, 'post-rewrite'), repo).status).toBe(0);
     expect(await received(localOut)).toBe(PAIRS);
     expect(await received(path.join(dir, 'got-cli'))).toBe(PAIRS);
-  });
+  }, HOOK_TEST_TIMEOUT);
 
   it('a REAL amend, through core.hooksPath, reaches the CLI as "<old> <new>"', async () => {
     const out = path.join(dir, 'got-amend');
@@ -166,7 +177,7 @@ describe.skipIf(isWindows)('the installed post-rewrite hook delivers git\'s pair
     const after = git('rev-parse', 'HEAD');
     expect(after).not.toBe(before);
     expect((await received(out)).trim()).toBe(`${before} ${after}`);
-  });
+  }, AMEND_TEST_TIMEOUT);
 
   it('repairs a repo-local block in place and leaves the user\'s own hook alone', () => {
     expect(needsStdinRepair(OLD_LOCAL)).toBe(true);
@@ -240,7 +251,7 @@ describe.skipIf(isWindows)('the installed post-rewrite hook delivers git\'s pair
     });
     const after = git('rev-parse', 'HEAD');
     expect((await received(out)).trim()).toBe(`${before} ${after}`);
-  }, 20_000);
+  }, AMEND_TEST_TIMEOUT);
 
   // Every shell a user's /bin/sh might be. dash matters most: it is /bin/sh on
   // Debian and Ubuntu, and it parks the original fd 2 at fd 10 when a builtin

@@ -419,3 +419,120 @@ export function verifyScrubbedNote(before: unknown, after: unknown, opts: ScrubO
   if (!isDeepStrictEqual(withoutAllowedPaths(before, dropped), withoutAllowedPaths(after, dropped))) return 'a non-prompt field changed';
   return null;
 }
+
+// ─── RhodeCode-governed repositories (OR-108, D3/D5) ──────────────────────
+//
+// In a governed repository a note's legacy `origin` object keeps only an
+// allow-list of metadata keys. A key added to the legacy note later stays out
+// until someone lists it here. Top-level keys are allow-listed too: the
+// canonical `attribution_record` and the rewrite marker `origin_rewrite` (shas
+// only) are kept as they are; any other top-level key is dropped by a scrub and
+// makes the note dirty for the push check, so a key added later cannot reach a
+// governed server unseen.
+
+/** Legacy `origin` keys a note may carry into a RhodeCode-governed repository. */
+export const GOVERNED_LEGACY_NOTE_KEYS: readonly string[] = [
+  'version', 'sessionId', 'model', 'agent', 'promptCount', 'linesAdded', 'linesRemoved', 'tokensUsed', 'costUsd',
+  'durationMs', 'aiPercentage', 'humanPercentage', 'mixedPercentage', 'originUrl', 'previousSessionId', 'timestamp',
+];
+const GOVERNED_MARKER_KEYS: readonly string[] = ['promptTextWithheld', 'rhodecodeGoverned'];
+/** Top-level note keys a governed repository may hold; `origin` is filtered on its own. */
+export const GOVERNED_TOP_LEVEL_KEYS: readonly string[] = ['origin', 'attribution_record', 'origin_rewrite'];
+
+/** One legacy `origin` object, filtered to the allow-list and marked as governed. */
+export function governedLegacyOrigin(origin: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of GOVERNED_LEGACY_NOTE_KEYS) {
+    if (has(origin, key) && origin[key] !== undefined) out[key] = origin[key];
+  }
+  out.promptTextWithheld = true;
+  out.rhodecodeGoverned = true;
+  return out;
+}
+
+/**
+ * The keys of a parsed note that a governed repository must not hold, as
+ * paths (`origin.prompts`, or a bare top-level key); `[]` when it may. null
+ * when the value cannot be judged: not a JSON object, or an `origin` that is
+ * not an object.
+ */
+export function governedNoteViolations(note: unknown): string[] | null {
+  if (!isPlainObject(note)) return null;
+  if (has(note, 'origin') && !isPlainObject(note.origin)) return null;
+  const topLevel = new Set(GOVERNED_TOP_LEVEL_KEYS);
+  const out = Object.keys(note).filter((k) => !topLevel.has(k));
+  if (has(note, 'origin')) {
+    const allowed = new Set([...GOVERNED_LEGACY_NOTE_KEYS, ...GOVERNED_MARKER_KEYS]);
+    out.push(...Object.keys(note.origin).filter((k) => !allowed.has(k)).map((k) => `origin.${k}`));
+  }
+  return out.sort();
+}
+
+/** Only the allow-listed top-level keys of a note, with `origin` filtered and marked. */
+function governedNote(note: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const key of GOVERNED_TOP_LEVEL_KEYS) {
+    if (!has(note, key)) continue;
+    out[key] = key === 'origin' ? governedLegacyOrigin(note.origin) : note[key];
+  }
+  return out;
+}
+
+/** Does this stored note body fit a governed repository? Unreadable bodies do not. */
+export function governedNoteBodyIsClean(body: string | null | undefined): boolean {
+  if (typeof body !== 'string') return false;
+  try {
+    const v = governedNoteViolations(JSON.parse(body));
+    return v !== null && v.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The governed counterpart of scrubNoteBody: `clean` when nothing has to go,
+ * `rewritten` with the legacy object filtered (and every other top-level key
+ * kept), `blocked` when the body cannot be judged.
+ */
+export function governedScrubNoteBody(body: string): NoteScrubResult & { parsed?: unknown } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { status: 'blocked', changed: false, scrubbed: body, reason: 'not_json', field: '' };
+  }
+  const violations = governedNoteViolations(parsed);
+  if (violations === null) {
+    const reason: NoteBlockReason = isPlainObject(parsed) ? 'origin_not_object' : 'not_json_object';
+    return { status: 'blocked', changed: false, scrubbed: parsed, reason, field: reason === 'origin_not_object' ? 'origin' : '', parsed };
+  }
+  if (violations.length === 0) return { status: 'clean', changed: false, scrubbed: parsed, parsed };
+  const scrubbed = governedNote(parsed as Record<string, any>);
+  return { status: 'rewritten', changed: true, scrubbed, removed: {}, droppedEditsJson: 0, droppedKeys: violations, parsed } as any;
+}
+
+/**
+ * Independent check of a governed rewrite: the result has no disallowed key,
+ * every allowed key (legacy and top-level) is unchanged, and a legacy object,
+ * when there is one, is marked as governed.
+ */
+export function verifyGovernedScrub(before: unknown, after: unknown): string | null {
+  if (!isPlainObject(before)) return 'source is not an Origin note';
+  if (!isPlainObject(after)) return 'rewrite is not an Origin note';
+  if (has(before, 'origin') !== has(after, 'origin')) return 'the legacy note was added or removed';
+  const v = governedNoteViolations(after);
+  if (v === null || v.length > 0) return 'rewrite still carries keys a governed repository may not hold';
+  for (const key of GOVERNED_TOP_LEVEL_KEYS) {
+    if (key === 'origin') continue;
+    if (has(before, key) !== has(after, key) || !isDeepStrictEqual(before[key], after[key])) return `a kept top-level field changed (${key})`;
+  }
+  if (!has(before, 'origin')) return null;
+  if (!isPlainObject(before.origin)) return 'source is not an Origin note';
+  if (after.origin.promptTextWithheld !== true || after.origin.rhodecodeGoverned !== true) return 'rewrite is not marked as governed';
+  const bo = before.origin;
+  const ao = after.origin;
+  for (const key of GOVERNED_LEGACY_NOTE_KEYS) {
+    if (!isDeepStrictEqual(bo[key], ao[key])) return `an allowed field changed (${key})`;
+  }
+  return null;
+}

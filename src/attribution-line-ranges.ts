@@ -113,6 +113,64 @@ export const MAX_FILE_LINES = 4000;
 
 const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
+// ─── Where the commit's patch and texts come from ───────────────────────────
+
+/**
+ * The few VCS reads a projection makes (OR-70, D2). The projector itself is
+ * VCS-neutral: it needs a revision's parents, its `-U0` patch in Git's
+ * `diff --git` form, the paths it got by renaming, and file texts. Git is the
+ * default (gitCommitPatchSource, the exact calls this module always made);
+ * Mercurial and Subversion live in vcs-commit-patch-source.ts.
+ *
+ * Every read is bounded by the projection deadline (gitTimeoutMs) and fails
+ * closed: null, or a throw from `patch`, never a guess.
+ */
+export interface CommitPatchSource {
+  readonly vcs: 'git' | 'hg' | 'svn';
+  /** A full revision id of this VCS (what `commitSha` must be). */
+  isRevision(id: string): boolean;
+  /** The revision's parents, first parent first; [] for a root; null when unreadable. */
+  parents(rev: string, deadline: ProjectionDeadline | undefined): string[] | null;
+  /**
+   * The revision's `-U0` patch against its first parent, in `git diff-tree -p`
+   * form, covering at least `paths` (sections for other paths are ignored by
+   * the caller). Throws when it cannot be read.
+   */
+  patch(rev: string, parents: string[], paths: string[], deadline: ProjectionDeadline | undefined): string;
+  /**
+   * The paths a non-merge revision got from ANOTHER path (a rename or a copy
+   * the patch shows as a plain add); null when that cannot be said. An add
+   * this names degrades with `possible_rename`.
+   */
+  renameTargets(parent: string, rev: string, deadline: ProjectionDeadline | undefined): { has(path: string): boolean } | null;
+  /** The file's text at `rev`, or null (missing, unreadable, a directory). */
+  fileText(rev: string, path: string, deadline: ProjectionDeadline | undefined): string | null;
+}
+
+/** Git: the exact calls the projector made before the reads were factored out. */
+export function gitCommitPatchSource(repoPath: string): CommitPatchSource {
+  return {
+    vcs: 'git',
+    isRevision: (id) => FULL_SHA.test(id || ''),
+    parents(rev, deadline) {
+      const parentsLine = gitOrNull(['rev-list', '--parents', '-n', '1', rev], { cwd: repoPath, timeoutMs: gitTimeoutMs(deadline, 10_000) });
+      return parentsLine ? parentsLine.split(/\s+/).slice(1) : null;
+    },
+    patch(rev, parents, paths, deadline) {
+      // A merge is diffed against its first parent; `--root` diffs a root commit
+      // against the empty tree. Only the edited paths are diffed.
+      const base = parents.length > 1 ? [parents[0]] : [];
+      return git(
+        ['-c', 'core.quotePath=false', 'diff-tree', '-r', '-p', '-U0', '-M', '--root', '--no-color', '--no-ext-diff',
+          '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', ...base, rev, '--', ...paths.map(literalPathspec)],
+        { cwd: repoPath, timeoutMs: gitTimeoutMs(deadline, 15_000), maxBuffer: 32 * 1024 * 1024 },
+      );
+    },
+    renameTargets: (parent, rev, deadline) => renameTargetsOf(repoPath, parent, rev, deadline),
+    fileText: (rev, p, deadline) => readFileAtRev(repoPath, rev, p, { timeoutMs: gitTimeoutMs(deadline, 10_000) }),
+  };
+}
+
 // ─── Wall-clock budget ──────────────────────────────────────────────────────
 
 /** One absolute expiry shared by every step of a writer's projection. */
@@ -319,6 +377,12 @@ export function parseCommitPatch(patch: string): CommitFileDiff[] {
         oldPath = l.slice('rename from '.length); sawOld = true; unparseable ||= oldPath.startsWith('"');
       } else if (l.startsWith('rename to ')) {
         newPath = l.slice('rename to '.length); sawNew = true; unparseable ||= newPath.startsWith('"');
+      } else if (l.startsWith('copy from ')) {
+        // Mercurial's recorded copy (OR-70); git prints it only with -C, which
+        // the Git source never passes. The old side is the copy's source.
+        oldPath = l.slice('copy from '.length); sawOld = true; unparseable ||= oldPath.startsWith('"');
+      } else if (l.startsWith('copy to ')) {
+        newPath = l.slice('copy to '.length); sawNew = true; unparseable ||= newPath.startsWith('"');
       } else if (l.startsWith('new file mode ')) {
         added = true;
       } else if (l.startsWith('deleted file mode ')) {
@@ -549,6 +613,8 @@ export interface ProjectCommitLineClaimsInput {
   soleSessionFiles?: ReadonlySet<string>;
   /** The caller's budget; on expiry the commit projects nothing (`timeout`). */
   deadline?: ProjectionDeadline;
+  /** Where the patch and texts come from; Git at `repoPath` when absent (OR-70). */
+  source?: CommitPatchSource;
 }
 
 /**
@@ -583,15 +649,15 @@ export function projectCommitLineClaims(input: ProjectCommitLineClaimsInput): Co
 
   const { deadline } = input;
   try {
-    const { repoPath, commitSha } = input;
-    if (!FULL_SHA.test(commitSha || '')) { drop('commit_unreadable'); return empty(); }
+    const { commitSha } = input;
+    const source = input.source ?? gitCommitPatchSource(input.repoPath);
+    if (!source.isRevision(commitSha || '')) { drop('commit_unreadable'); return empty(); }
     // A cut edit list may have lost any edit to any file: nothing it touches can be replayed.
     if (input.turns.some((t) => t.truncated)) { drop('capture_truncated'); return empty(); }
     if (input.binding === null) { drop('no_attested_binding'); return empty(); }
 
-    const parentsLine = gitOrNull(['rev-list', '--parents', '-n', '1', commitSha], { cwd: repoPath, timeoutMs: gitTimeoutMs(deadline, 10_000) });
-    if (!parentsLine) { checkDeadline(deadline); drop('commit_unreadable'); return empty(); }
-    const parents = parentsLine.split(/\s+/).slice(1);
+    const parents = source.parents(commitSha, deadline);
+    if (!parents) { checkDeadline(deadline); drop('commit_unreadable'); return empty(); }
     const isMerge = parents.length > 1;
 
     const turns = [...input.turns].sort((x, y) => x.promptIndex - y.promptIndex);
@@ -610,18 +676,11 @@ export function projectCommitLineClaims(input: ProjectCommitLineClaimsInput): Co
     });
     if (admitted.length === 0) return empty();
 
-    // A merge is diffed against its first parent; `--root` diffs a root commit
-    // against the empty tree. Only the edited paths are diffed.
-    const base = isMerge ? [parents[0]] : [];
     const paths = diffPathsFor(admitted);
     if (paths.length === 0) return empty();
     let patch: string;
     try {
-      patch = git(
-        ['-c', 'core.quotePath=false', 'diff-tree', '-r', '-p', '-U0', '-M', '--root', '--no-color', '--no-ext-diff',
-          '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', ...base, commitSha, '--', ...paths.map(literalPathspec)],
-        { cwd: repoPath, timeoutMs: gitTimeoutMs(deadline, 15_000), maxBuffer: 32 * 1024 * 1024 },
-      );
+      patch = source.patch(commitSha, parents, paths, deadline);
     } catch (err) {
       if (err instanceof ProjectionTimeout) throw err;
       checkDeadline(deadline);
@@ -631,7 +690,7 @@ export function projectCommitLineClaims(input: ProjectCommitLineClaimsInput): Co
     const parentRev = parents[0] ?? null;
     // Rename targets of the whole commit, read at most once and only when an
     // added path needs them (see renameTargetsOf). undefined: not read yet.
-    let renameTargets: Set<string> | null | undefined;
+    let renameTargets: { has(path: string): boolean } | null | undefined;
 
     const files: ProjectedLineFile[] = [];
     for (const fd of parseCommitPatch(patch)) {
@@ -650,14 +709,14 @@ export function projectCommitLineClaims(input: ProjectCommitLineClaimsInput): Co
       // not pair the path with anything. A merge keeps the old rule.
       if (fd.oldPath === null && parents.length > 0) {
         if (parents.length > 1) { drop('possible_rename', fd.path); continue; }
-        if (renameTargets === undefined) renameTargets = renameTargetsOf(repoPath, parents[0], commitSha, deadline);
+        if (renameTargets === undefined) renameTargets = source.renameTargets(parents[0], commitSha, deadline);
         if (renameTargets === null || renameTargets.has(fd.path)) { drop('possible_rename', fd.path); continue; }
       }
       if (fd.path.toLowerCase().endsWith('.ipynb')) { drop('notebook', fd.path); continue; }
       if (fd.nonText) { drop('binary_or_unreadable', fd.path); continue; }
       if (fd.addedLines.size === 0) { drop('not_new_side', fd.path); continue; }
 
-      const result = projectFile(repoPath, commitSha, parentRev, isMerge, { ...fd, path: fd.path }, lineage, turns, deadline);
+      const result = projectFile(source, commitSha, parentRev, isMerge, { ...fd, path: fd.path }, lineage, turns, deadline);
       if ('reason' in result) { drop(result.reason, fd.path); continue; }
       if (result.ranges.length === 0) { drop('not_new_side', fd.path); continue; }
       files.push({ path: fd.path, ranges: result.ranges });
@@ -731,7 +790,7 @@ function diffPathsFor(admitted: AdmittedEdit[]): string[] {
 }
 
 function projectFile(
-  repoPath: string,
+  source: CommitPatchSource,
   commitSha: string,
   parentRev: string | null,
   isMerge: boolean,
@@ -751,11 +810,11 @@ function projectFile(
   let baseText = '';
   if (fd.oldPath !== null) {
     if (!parentRev) return { reason: 'binary_or_unreadable' };
-    const read = readFileAtRev(repoPath, parentRev, fd.oldPath, { timeoutMs: gitTimeoutMs(deadline, 10_000) });
+    const read = source.fileText(parentRev, fd.oldPath, deadline);
     if (read === null) { checkDeadline(deadline); return { reason: 'binary_or_unreadable' }; }
     baseText = read;
   }
-  const target = readFileAtRev(repoPath, commitSha, fd.path, { timeoutMs: gitTimeoutMs(deadline, 10_000) });
+  const target = source.fileText(commitSha, fd.path, deadline);
   if (target === null) { checkDeadline(deadline); return { reason: 'binary_or_unreadable' }; }
   if (baseText.includes('\u0000') || target.includes('\u0000')) return { reason: 'binary_or_unreadable' };
   if (!withinBounds(baseText) || !withinBounds(target)) return { reason: 'oversized' };

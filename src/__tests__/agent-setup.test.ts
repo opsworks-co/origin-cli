@@ -6,10 +6,11 @@ import os from 'os';
 import path from 'path';
 import {
   parseVersion, parseClaudeStatus, parseCodexStatus, parseCursorStatus, parseDevinStatus,
-  geminiStatus, copilotStatus, lastRunProblem, probeAgent, loginSteps, parseAgentSetupUrl,
+  geminiStatus, copilotStatus, lastRunProblem, probeAgent, loginSteps, parseAgentSetupUrl, signsInWithoutTerminal,
   type ProbeDeps, type RunResult,
 } from '../agent-setup.js';
-import { agentLoginScript } from '../url-handler.js';
+import { agentLoginScript, agentSetupBackgroundArgs } from '../url-handler.js';
+import { backgroundLoginNotice } from '../commands/agent-setup.js';
 import { runLoginSteps } from '../commands/agent-setup.js';
 
 const ok = (stdout: string, stderr = '', code = 0): RunResult => ({ code, stdout, text: `${stdout}\n${stderr}` });
@@ -66,8 +67,27 @@ describe('status parsers', () => {
   });
 
   it('copilot: unknown unless a token is in the environment', () => {
-    expect(copilotStatus({}).signedIn).toBeNull();
-    expect(copilotStatus({ GH_TOKEN: 'x' })).toMatchObject({ signedIn: true, method: 'GH_TOKEN' });
+    const none = { home: '/h', readFile: () => null };
+    expect(copilotStatus({ ...none, env: {} }).signedIn).toBeNull();
+    expect(copilotStatus({ ...none, env: { GH_TOKEN: 'x' } })).toMatchObject({ signedIn: true, method: 'GH_TOKEN' });
+  });
+
+  it('copilot: signed in once `copilot login` records the user in ~/.copilot/config.json', () => {
+    // The real file: a comment header, then JSON. The token itself is in the keychain.
+    const config = '// User settings belong in settings.json.\n// This file is managed automatically.\n' + JSON.stringify({
+      firstLaunchAt: '2026-07-20T13:43:18.724Z',
+      loggedInUsers: [{ host: 'https://github.com', login: 'octo', kind: 'githubDotCom' }],
+      lastLoggedInUser: { host: 'https://github.com', login: 'octo' },
+    }, null, 2);
+    const at = (text: string) => ({ home: '/h', env: {}, readFile: (f: string) => (f === path.join('/h', '.copilot', 'config.json') ? text : null) });
+    expect(copilotStatus(at(config))).toEqual({ signedIn: true, account: 'octo', plan: null, method: 'GitHub' });
+    // An enterprise host is named.
+    const ghe = JSON.stringify({ lastLoggedInUser: { host: 'https://acme.ghe.com', login: 'jo' }, loggedInUsers: [{ host: 'https://acme.ghe.com', login: 'jo' }] });
+    expect(copilotStatus(at(ghe))).toMatchObject({ signedIn: true, account: 'jo', method: 'acme.ghe.com' });
+    // No user recorded stays unknown, not signed out: the token may still come from `gh`.
+    expect(copilotStatus(at(JSON.stringify({ firstLaunchAt: 'x' }))).signedIn).toBeNull();
+    expect(copilotStatus(at(JSON.stringify({ loggedInUsers: [] }))).signedIn).toBeNull();
+    expect(copilotStatus(at('not json')).signedIn).toBeNull();
   });
 });
 
@@ -189,6 +209,28 @@ describe('links and login', () => {
     });
     expect(r).toEqual({ failed: true });
     expect(events).toEqual(['run logout', 'report', 'run login', 'report']);
+  });
+
+  it('a Sign in link runs in the background, except for agents that sign in inside their own app', () => {
+    expect(agentSetupBackgroundArgs({ action: 'check' })).toEqual(['agents', 'check', '--report', '--quiet']);
+    expect(agentSetupBackgroundArgs({ action: 'login', agent: 'claude', switchAccount: false })).toEqual(['agents', 'login', 'claude', '--background']);
+    expect(agentSetupBackgroundArgs({ action: 'login', agent: 'codex', switchAccount: true })).toEqual(['agents', 'login', 'codex', '--switch', '--background']);
+    expect(agentSetupBackgroundArgs({ action: 'login', agent: 'gemini', switchAccount: false })).toBeNull();
+    expect(agentSetupBackgroundArgs({ action: 'login', agent: 'antigravity', switchAccount: true })).toBeNull();
+    expect(['claude', 'codex', 'cursor', 'copilot', 'devin'].every((a) => signsInWithoutTerminal(a as any))).toBe(true);
+  });
+
+  it('in the background Copilot uses the browser flow, never a device code nobody can see', () => {
+    expect(loginSteps('copilot', false, true).steps).toEqual([['copilot', 'login', '--web-flow']]);
+    expect(loginSteps('copilot').steps).toEqual([['copilot', 'login']]);
+    expect(loginSteps('claude', true, true).steps).toEqual([['claude', 'auth', 'logout'], ['claude', 'auth', 'login']]);
+  });
+
+  it('a background sign-in ends with a notification that says how it went', () => {
+    expect(backgroundLoginNotice('claude', { signedIn: true, account: 'a@b.co' }, null)).toEqual({ title: 'Claude Code is signed in', body: 'Signed in as a@b.co.' });
+    expect(backgroundLoginNotice('copilot', { signedIn: null, account: null }, null).title).toBe('Copilot CLI is signed in');
+    expect(backgroundLoginNotice('codex', { signedIn: false, account: null }, null).title).toBe('Codex sign-in did not finish');
+    expect(backgroundLoginNotice('cursor', null, 'no sign-in within 10 minutes').body).toBe('no sign-in within 10 minutes. Try Sign in again from Origin.');
   });
 
   it('the terminal script runs `origin agents login`, then leaves a shell', () => {

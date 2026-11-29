@@ -80,4 +80,32 @@ describe('carryForwardTurnState', () => {
     carryForwardTurnState(fresh, { sessionId: SESSION, sessionTag: 'old', prompts: [] });
     expect(fresh.prompts).toEqual(['only']);
   });
+
+  // Prod 85a61814: `prompts` is counted from `startedAt` (everything older goes
+  // into promptIndexBase). Carrying the old launch's list while keeping the
+  // resume's start counted those turns twice and moved every row 80 places up.
+  it('carries the start the carried prompts are counted from', () => {
+    const fresh = { sessionId: SESSION, sessionTag: 'new', prompts: [] as string[], startedAt: '2026-11-19T00:56:51.000Z' };
+    carryForwardTurnState(fresh, {
+      sessionId: SESSION, sessionTag: 'old', prompts: ['a', 'b', 'c'], startedAt: '2026-11-17T20:12:26.000Z',
+    });
+    expect(fresh.prompts).toEqual(['a', 'b', 'c']);
+    expect(fresh.startedAt).toBe('2026-11-17T20:12:26.000Z');
+  });
+
+  it('keeps its own start when it keeps its own prompts', () => {
+    const richer = { sessionId: SESSION, sessionTag: 'new', prompts: ['a', 'b', 'c', 'd'], startedAt: '2026-11-19T00:56:51.000Z' };
+    carryForwardTurnState(richer, {
+      sessionId: SESSION, sessionTag: 'old', prompts: ['a', 'b'], startedAt: '2026-11-17T20:12:26.000Z',
+    });
+    expect(richer.startedAt).toBe('2026-11-19T00:56:51.000Z');
+  });
+
+  it('never moves the start later, and ignores an unreadable one', () => {
+    const fresh = { sessionId: SESSION, sessionTag: 'new', prompts: [] as string[], startedAt: '2026-11-17T20:12:26.000Z' };
+    carryForwardTurnState(fresh, { sessionId: SESSION, sessionTag: 'old', prompts: ['a'], startedAt: '2026-11-19T00:00:00.000Z' });
+    expect(fresh.startedAt).toBe('2026-11-17T20:12:26.000Z');
+    carryForwardTurnState(fresh, { sessionId: SESSION, sessionTag: 'old', prompts: ['a', 'b'], startedAt: 'not a date' });
+    expect(fresh.startedAt).toBe('2026-11-17T20:12:26.000Z');
+  });
 });

@@ -5,8 +5,26 @@ import chalk from 'chalk';
 import { spawnSync } from 'child_process';
 import os from 'os';
 import {
-  checkAgents, isSetupAgent, loginSteps, SETUP_AGENTS, type AgentSetupReport,
+  checkAgents, isSetupAgent, loginSteps, signsInWithoutTerminal, SETUP_AGENTS, type AgentSetupReport, type SetupAgent,
 } from '../agent-setup.js';
+import { sendDesktopNotification } from '../session-limits.js';
+
+/** A background sign-in nobody finishes in the browser is given up after this. */
+export const BACKGROUND_LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
+
+const AGENT_NAMES: Record<SetupAgent, string> = {
+  claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini CLI',
+  copilot: 'Copilot CLI', antigravity: 'Antigravity', devin: 'Devin',
+};
+
+/** The desktop notification a background sign-in ends with. */
+export function backgroundLoginNotice(agent: SetupAgent, after: { signedIn: boolean | null; account: string | null } | null, failed: string | null): { title: string; body: string } {
+  const name = AGENT_NAMES[agent];
+  if (!failed && after?.signedIn !== false) {
+    return { title: `${name} is signed in`, body: after?.account ? `Signed in as ${after.account}.` : 'The sign-in finished.' };
+  }
+  return { title: `${name} sign-in did not finish`, body: failed ? `${failed}. Try Sign in again from Origin.` : 'Try Sign in again from Origin.' };
+}
 
 /** Send the report to Origin, on this machine's row. Never throws. */
 export async function reportAgentSetup(report: AgentSetupReport): Promise<boolean> {
@@ -83,13 +101,19 @@ export async function runLoginSteps(steps: string[][], signOut: number, deps: Lo
   return { failed: false };
 }
 
-export async function agentsLoginAction(agent: string, opts: { switch?: boolean }): Promise<void> {
+export async function agentsLoginAction(agent: string, opts: { switch?: boolean; background?: boolean }): Promise<void> {
   if (!isSetupAgent(agent)) {
     console.error(chalk.red(`Unknown agent "${agent}". One of: ${SETUP_AGENTS.join(', ')}.`));
     process.exitCode = 2;
     return;
   }
-  const { steps, signOut, note } = loginSteps(agent, !!opts.switch);
+  const background = !!opts.background;
+  if (background && !signsInWithoutTerminal(agent)) {
+    console.error(chalk.red(`${agent} signs in inside its own app, so it needs a terminal: run \`origin agents login ${agent}\` without --background.`));
+    process.exitCode = 2;
+    return;
+  }
+  const { steps, signOut, note } = loginSteps(agent, !!opts.switch, background);
   console.log(chalk.bold(`\nOrigin: ${opts.switch ? 'switching the account of' : 'signing in to'} ${agent}`));
   console.log(chalk.gray('You sign in with the agent itself; Origin never sees your password or token.'));
   if (note) console.log(chalk.cyan(note));
@@ -97,19 +121,39 @@ export async function agentsLoginAction(agent: string, opts: { switch?: boolean 
   const checkAndReport = async () => {
     const report = await checkAgents();
     const mine = report.agents.find((a) => a.agent === agent);
-    return { sent: await reportAgentSetup(report), line: mine ? line(mine) : null };
+    return { sent: await reportAgentSetup(report), line: mine ? line(mine) : null, status: mine ? { signedIn: mine.signedIn, account: mine.account } : null };
   };
+  let lastError: string | null = null;
   const { failed } = await runLoginSteps(steps, signOut, {
     run: (argv) => {
-      const r = spawnSync(argv[0], argv.slice(1), { stdio: 'inherit', shell: process.platform === 'win32' });
-      return r.error ? { ok: false, error: (r.error as any).code === 'ENOENT' ? 'not installed' : r.error.message } : { ok: true };
+      // In the background there is no terminal to type into: stdin is closed,
+      // the agent opens its sign-in page in the browser, and a sign-in nobody
+      // finishes is given up instead of waiting forever.
+      const r = spawnSync(argv[0], argv.slice(1), {
+        stdio: background ? ['ignore', 'inherit', 'inherit'] : 'inherit',
+        shell: process.platform === 'win32',
+        windowsHide: background,
+        ...(background ? { timeout: BACKGROUND_LOGIN_TIMEOUT_MS, killSignal: 'SIGTERM' as const } : {}),
+      });
+      if (r.error) {
+        const code = (r.error as any).code;
+        lastError = code === 'ENOENT' ? 'not installed' : code === 'ETIMEDOUT' ? 'no sign-in within 10 minutes' : r.error.message;
+        return { ok: false, error: lastError };
+      }
+      return { ok: true };
     },
     checkAndReport,
     log: (m) => console.log(m),
   });
-  if (failed) { process.exitCode = 1; return; }
+  const notice = (line: { signedIn: boolean | null; account: string | null } | null) => {
+    if (!background) return;
+    const n = backgroundLoginNotice(agent, line, lastError);
+    sendDesktopNotification(n.title, n.body);
+  };
+  if (failed) { process.exitCode = 1; notice(null); return; }
   console.log(chalk.gray('\nChecking the agents again…'));
   const after = await checkAndReport();
   if (after.line) console.log(after.line);
   console.log(after.sent ? chalk.gray('Sent to Origin — the settings page updates by itself.') : chalk.yellow('Could not send this to Origin (not logged in?).'));
+  notice(after.status);
 }

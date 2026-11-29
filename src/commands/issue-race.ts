@@ -12,7 +12,7 @@
 // launch returns once its agent is detached. All of them branch from the same
 // base, so the attempts start level.
 import chalk from 'chalk';
-import { raceAgents, agentBackgroundArgv, MIN_RACE_AGENTS, MAX_RACE_AGENTS, type IssueAgent } from '../issue-prompt.js';
+import { raceAgents, agentBackgroundArgv, MAX_RACE_AGENTS, type IssueAgent } from '../issue-prompt.js';
 import { issueStartCommand, findOnPath, missingAgentHint, type IssueStartDeps, type IssueStartResult } from './issue-start.js';
 
 export interface IssueRaceOptions {
@@ -39,9 +39,11 @@ export async function issueRaceCommand(
 ): Promise<IssueRaceArm[] | null> {
   const log = injected?.log ?? ((l: string) => console.log(l));
   const error = injected?.error ?? ((l: string) => console.error(l));
-  const agents = raceAgents(opts.agents);
+  // One agent is a race too: this computer's arm, beside arms the web queued
+  // on machine runners (Race agents…).
+  const agents = raceAgents(opts.agents, 1);
   if (!agents) {
-    error(chalk.red(`--agents takes ${MIN_RACE_AGENTS}–${MAX_RACE_AGENTS} different agents, comma-separated (e.g. claude,codex); not "${opts.agents ?? ''}".`));
+    error(chalk.red(`--agents takes 1–${MAX_RACE_AGENTS} different agents, comma-separated (e.g. claude,codex); not "${opts.agents ?? ''}".`));
     process.exitCode = 2;
     return null;
   }

@@ -47,7 +47,22 @@ export const BUDGET_END_QUIET_MS = 60_000;
 // exits — their sessions are deliberately kept ALIVE while breached so
 // the continued burn stays tracked (and badged) on the dashboard; the
 // git pre-commit gate is what stops their work from landing.
-export const BUDGET_BLOCKING_AGENTS: ReadonlySet<string> = new Set(['claude-code', 'gemini']);
+//
+// Devin CLI honors exit 2 on UserPromptSubmit too ("Prompt blocked: …",
+// checked with devin 3000.2.17, 2026-11-28). It has no PreToolUse hook from
+// Origin, so for Devin the prompt gate is the whole block.
+export const BUDGET_BLOCKING_AGENTS: ReadonlySet<string> = new Set(['claude-code', 'gemini', 'devin']);
+
+/**
+ * Write a block reason where the agent shows it. Claude Code and Gemini show
+ * a blocking hook's stderr. Devin CLI shows its STDOUT after "Prompt blocked:"
+ * and drops stderr, so a Devin block with the reason on stderr alone reads as
+ * an empty "Prompt blocked:".
+ */
+export function writeBlockReason(reason: string, ...slugs: Array<string | undefined>): void {
+  process.stderr.write(reason + '\n');
+  if (slugs.some((s) => (s || '').toLowerCase() === 'devin')) process.stdout.write(reason + '\n');
+}
 
 // Tracked per breach EPISODE (process-local in the heartbeat daemon —
 // a daemon restart re-notifying once is acceptable; persisting flags in

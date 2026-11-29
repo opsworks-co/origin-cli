@@ -22,12 +22,13 @@ import os from 'os';
 import path from 'path';
 import { LAUNCH_URL_SCHEME, issueRunEpicCommandLine, parseIssueCloudUrl, parseIssueLaunchUrl, parseIssueRaceUrl, parseIssueRunEpicUrl, type IssueCloudRequest, type IssueLaunchRequest, type IssueRaceRequest, type IssueRunEpicRequest } from './issue-prompt.js';
 import { UNSET_AGENT_SESSION_ENV_SH, freshAgentEnv } from './agent-env.js';
-import { parseAgentSetupUrl, type AgentSetupLink } from './agent-setup.js';
+import { parseAgentSetupUrl, signsInWithoutTerminal, type AgentSetupLink } from './agent-setup.js';
 import { parseReviewLaunchUrl, reviewRunCommandText, type ReviewLaunchRequest } from './review-run.js';
 
 /** The `origin issue start` flag a link's mode maps to. */
-function modeFlag(req: Pick<IssueLaunchRequest, 'worktree' | 'background' | 'force'>): string {
-  return (req.background ? ' --background' : req.worktree ? ' --worktree' : '') + (req.force ? ' --force' : '');
+function modeFlag(req: Pick<IssueLaunchRequest, 'worktree' | 'background' | 'force' | 'model'>): string {
+  // The model is a plain id (AGENT_MODEL_ID in parseIssueLaunchUrl): safe bare on a command line.
+  return (req.background ? ' --background' : req.worktree ? ' --worktree' : '') + (req.force ? ' --force' : '') + (req.model ? ` --model ${req.model}` : '');
 }
 
 const ORIGIN_DIR = path.join(os.homedir(), '.origin');
@@ -456,7 +457,7 @@ function startInBackground(dir: string, req: IssueLaunchRequest, self: [string, 
   const out = fs.openSync(LOG_FILE, 'a');
   try {
     const child = platform === 'win32'
-      ? spawn(self[0], [self[1], 'issue', 'start', req.shortId, '--agent', req.agent, '--background', ...(req.force ? ['--force'] : []), '--repo-id', req.repoId], { cwd: dir, detached: true, stdio: ['ignore', out, out], env: freshAgentEnv(process.env), windowsHide: true })
+      ? spawn(self[0], [self[1], 'issue', 'start', req.shortId, '--agent', req.agent, '--background', ...(req.force ? ['--force'] : []), ...(req.model ? ['--model', req.model] : []), '--repo-id', req.repoId], { cwd: dir, detached: true, stdio: ['ignore', out, out], env: freshAgentEnv(process.env), windowsHide: true })
       : spawn(loginShell(), ['-ilc', start], { cwd: dir, detached: true, stdio: ['ignore', out, out], env: freshAgentEnv(process.env), windowsHide: true });
     child.on('error', () => { /* logged below by the exit path */ });
     child.unref();
@@ -575,7 +576,7 @@ async function openCloudUrl(url: string, req: IssueCloudRequest, injected?: Part
 
 // ── Settings → Agents ───────────────────────────────────────────────────────
 
-/** The script a Sign in link runs: the agent's login, then a shell left open. */
+/** The script a Sign in link runs for Gemini / Antigravity: the agent's login, then a shell left open. */
 export function agentLoginScript(link: Extract<AgentSetupLink, { action: 'login' }>, self: [string, string]): string {
   const cmd = `${shQuote(self[0])} ${shQuote(self[1])} agents login ${shQuote(link.agent)}${link.switchAccount ? ' --switch' : ''}`;
   return [
@@ -586,6 +587,13 @@ export function agentLoginScript(link: Extract<AgentSetupLink, { action: 'login'
   ].join('\n');
 }
 
+/** The `origin agents …` arguments a Settings → Agents link runs with no window. */
+export function agentSetupBackgroundArgs(link: AgentSetupLink): string[] | null {
+  if (link.action === 'check') return ['agents', 'check', '--report', '--quiet'];
+  if (!signsInWithoutTerminal(link.agent)) return null;
+  return ['agents', 'login', link.agent, ...(link.switchAccount ? ['--switch'] : []), '--background'];
+}
+
 async function openAgentSetupUrl(url: string, link: AgentSetupLink): Promise<void> {
   if (isRepeatLaunch(url)) {
     log(`ignored a repeat of ${url} within ${REPEAT_MS / 1000}s`);
@@ -593,26 +601,30 @@ async function openAgentSetupUrl(url: string, link: AgentSetupLink): Promise<voi
   }
   const self = selfCommand();
   const platform = process.platform;
-  if (link.action === 'check') {
-    // Headless: a login shell for the PATH that finds the agent CLIs.
+  const headless = agentSetupBackgroundArgs(link);
+  if (headless) {
+    // No window: a login shell for the PATH that finds the agent CLIs. A
+    // sign-in opens the agent's page in the browser and ends with a desktop
+    // notification; the report it sends updates the Agents page.
     fs.mkdirSync(ORIGIN_DIR, { recursive: true });
     const out = fs.openSync(LOG_FILE, 'a');
     try {
       const child = platform === 'win32'
-        ? spawn(self[0], [self[1], 'agents', 'check', '--report', '--quiet'], { cwd: os.homedir(), detached: true, stdio: ['ignore', out, out], env: freshAgentEnv(process.env), windowsHide: true })
-        : spawn(loginShell(), ['-ilc', `${shQuote(self[0])} ${shQuote(self[1])} agents check --report --quiet`], { cwd: os.homedir(), detached: true, stdio: ['ignore', out, out], env: freshAgentEnv(process.env), windowsHide: true });
+        ? spawn(self[0], [self[1], ...headless], { cwd: os.homedir(), detached: true, stdio: ['ignore', out, out], env: freshAgentEnv(process.env), windowsHide: true })
+        : spawn(loginShell(), ['-ilc', [self[0], self[1], ...headless].map(shQuote).join(' ')], { cwd: os.homedir(), detached: true, stdio: ['ignore', out, out], env: freshAgentEnv(process.env), windowsHide: true });
       child.on('error', () => { /* logged below */ });
       child.unref();
     } catch (err: any) {
-      log(`could not check the agents: ${err?.message || err}`);
+      log(`could not run agents ${headless[1]}: ${err?.message || err}`);
       process.exitCode = 1;
       return;
     } finally {
       fs.closeSync(out);
     }
-    log('agents check');
+    log(headless.join(' '));
     return;
   }
+  if (link.action !== 'login') return;
   const launchDir = path.join(ORIGIN_DIR, 'launch');
   fs.mkdirSync(launchDir, { recursive: true });
   const script = path.join(launchDir, `${Date.now()}-login-${link.agent}${platform === 'win32' ? '.cmd' : '.command'}`);
@@ -799,7 +811,41 @@ async function openRunEpicUrl(url: string, req: IssueRunEpicRequest, injected?: 
   openInTerminal(`${Date.now()}-epic-${req.shortId.replace(/[^A-Za-z0-9._-]/g, '-')}`, runEpicLaunchScript(dir, req, self), runEpicWindowsScript(dir, req, self));
 }
 
-export async function openUrlCommand(url: string, injected?: Partial<FindCheckoutDeps>): Promise<void> {
+/**
+ * Why a Start found nothing to run in, for the issue (a `not_started` run).
+ * One line: the issue's banner shows the last line of a run's note
+ * (failureReason in the API), so a second line would hide the first. Pure.
+ */
+export function noCheckoutDetail(req: IssueLaunchRequest, hostname: string): string {
+  const what = req.repoName || req.repoId;
+  return `No checkout of ${what} on ${hostname}, so no agent started. Clone it there, or cd into your copy and run \`origin issue start ${req.shortId} --agent ${req.agent}${modeFlag(req)}\` once; Start finds it after that.`;
+}
+
+export type ReportNotStarted = (repoId: string, shortId: string, data: { agent: string; branch: null; background: boolean; hostname: string; status: 'not_started'; detail: string }) => Promise<unknown>;
+
+/**
+ * A Start that found no checkout: put the reason on the issue, so the Start
+ * dialog stops waiting and says why. Before this only the handler log knew
+ * (2026-11-29: Start on a repo never cloned here said "Sent to your machine"
+ * and nothing else ever happened). Returns the line for the handler log;
+ * a failed report is said there, never thrown.
+ */
+export async function reportNoCheckout(req: IssueLaunchRequest, hostname: string, report: ReportNotStarted): Promise<string> {
+  try {
+    await report(req.repoId, req.shortId, { agent: req.agent, branch: null, background: req.background, hostname, status: 'not_started', detail: noCheckoutDetail(req, hostname) });
+    return `told ${req.shortId} it did not start: no checkout`;
+  } catch (err: any) {
+    return `could not tell ${req.shortId} it did not start: ${err?.message || err}`;
+  }
+}
+
+async function defaultReportNotStarted(...args: Parameters<ReportNotStarted>): Promise<unknown> {
+  const [{ api }, { isConnectedMode }] = await Promise.all([import('./api.js'), import('./config.js')]);
+  if (!isConnectedMode()) return null;
+  return api.startIssueRun(...args);
+}
+
+export async function openUrlCommand(url: string, injected?: Partial<FindCheckoutDeps & { reportNotStarted: ReportNotStarted }>): Promise<void> {
   const setup = parseAgentSetupUrl(url);
   if (setup) return openAgentSetupUrl(url, setup);
   const race = parseIssueRaceUrl(url);
@@ -821,10 +867,11 @@ export async function openUrlCommand(url: string, injected?: Partial<FindCheckou
     log(`ignored a repeat of ${url} within ${REPEAT_MS / 1000}s`);
     return;
   }
-  const deps = { ...(await defaultFindDeps()), ...(injected || {}) };
+  const deps: FindCheckoutDeps & { reportNotStarted?: ReportNotStarted } = { ...(await defaultFindDeps()), ...(injected || {}) };
   const dir = await findCheckout(req, deps);
   if (dir) rememberCheckout(req.repoId, dir);
   log(`launch ${req.agent} on ${req.shortId} (repo ${req.repoId}) in ${dir ?? '<no checkout found>'}`);
+  if (!dir) log(await reportNoCheckout(req, os.hostname(), deps.reportNotStarted ?? defaultReportNotStarted));
 
   const self = selfCommand();
   if (req.background && dir) {

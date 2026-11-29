@@ -106,7 +106,8 @@ describe('supported-agent write matrix (real writer, real commit)', () => {
       const record = note[ATTRIBUTION_RECORD_NOTE_KEY];
       expect(validateFull(record).ok).toBe(true);
       expect(readRecord(record).status).toBe('exact');
-      expect(record.revision).toEqual({ vcs: 'git', id: sha });
+      // OR-108: the commit's own diff — one new one-line file.
+      expect(record.revision).toEqual({ vcs: 'git', id: sha, diff_stats: { lines_added: 1, lines_removed: 0 } });
       expect(record.contributions).toHaveLength(1);
       expect(record.contributions[0].agent).toEqual({ id: agent });
       expect(record.contributions[0].model).toEqual({ id: 'gpt-5.5' });
@@ -119,7 +120,7 @@ describe('supported-agent write matrix (real writer, real commit)', () => {
       expect(session).not.toHaveProperty('usage');
       expect(session).not.toHaveProperty('prompt_count');
       expect(session).not.toHaveProperty('iterations');
-      expect(record.revision).not.toHaveProperty('diff_stats');
+      // revision.diff_stats is measured now (OR-108) and asserted above.
       expect(record.contributions[0]).not.toHaveProperty('actor');
 
       // No prompt text, summary, markers or their fragments in the record.
@@ -263,7 +264,8 @@ describe('buildAttributionRecordForCommit field sources', () => {
       sessionId: 'local-s1', agentId: 'codex',
       iterationIndexBySha: { [SHA]: 0 }, promptHashByIndex: { 0: hash },
     }, opts);
-    expect(record!.contributions[0].session).toEqual({ id: 'local-s1', iterations: [{ index: 0, prompt_hash: hash }] });
+    // prompt_count = index + 1 (OR-108): the prompts up to the one that made it.
+    expect(record!.contributions[0].session).toEqual({ id: 'local-s1', iterations: [{ index: 0, prompt_hash: hash }], prompt_count: 1 });
     expect(validateFull(record).ok).toBe(true);
   });
 

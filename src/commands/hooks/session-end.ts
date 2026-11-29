@@ -59,6 +59,7 @@ import { redactSecrets } from '../../redaction.js';
 import { adoptRegisteredReservation, clearSessionState, rememberLocalSessionId, clipMappingsToPromptHistory, dropSessionMirror, getBranch, getGitCommonDir, getGitRoot, getHeadSha, getWorkingGitRoot, isPendingReservation, isProvisionalSessionId, movePromptIdentities, reconcilePromptHistory, reconcilePromptHistoryPlaced, resolveSessionBranch, saveSessionState, stampCaptured, stopHeartbeat, turnBaseline } from '../../session-state.js';
 import type { SessionState } from '../../session-state.js';
 import { memorySummaryMode, synthesizeSessionSummary } from '../../session-summary.js';
+import { tidyMemoryText } from '../../issue-prompt.js';
 import { samePath, sessionWorkTree, shellWindowTarget } from '../../session-worktree.js';
 import { addTodosFromSession, closedBySameSession, readMemoryTodos } from '../../todo.js';
 import { claimSessionCloses } from '../../todo-sweep.js';
@@ -79,6 +80,7 @@ import { applyAuthoredTotals, commitsThisSessionMayNote, currentSessionWorkTree,
 import { compareResolverWithPasses, createTurnObserver, observeReconstruction, type TurnObservation } from '../../resolve-turn.js';
 import { budgetRowDiffs, withCutFiles } from '../../budgeted-row-diff.js';
 import { partsField, replyTextPart, type DisplayPart } from '../../display-parts.js';
+import { nonGitVcsRemoteUrl } from '../../vcs-root.js';
 
 
 /**
@@ -764,7 +766,10 @@ export async function ensureServerSession(
       model: isSpecificModel(state.model) ? state.model : 'claude',
       repoPath: state.canonicalRepoPath || state.repoPath || saveCwd,
       checkoutPath: state.repoPath || undefined,
-      repoUrl: repoRemoteUrl(state.repoPath || state.canonicalRepoPath || saveCwd),
+      // OR-70 R9: an hg/svn session reports its remote as session-start does.
+      repoUrl: state.vcs && state.repoPath
+        ? ((await nonGitVcsRemoteUrl({ vcs: state.vcs, root: state.repoPath })) || undefined)
+        : repoRemoteUrl(state.repoPath || state.canonicalRepoPath || saveCwd),
       agentSlug,
       branch: state.branch || undefined,
       agentSessionId: (state as any).agentSessionId || state.claudeSessionId,
@@ -1836,7 +1841,8 @@ export async function handleSessionEnd(input: Record<string, any>, agentSlug?: s
         filesChanged,
         linesAdded: gitCapture.linesAdded,
         linesRemoved: gitCapture.linesRemoved,
-        summary: synthesizedSummary || commitSummary || parsed.summary || undefined,
+        // parsed.summary is the last message, a chat reply: no code blocks or home paths in memory.
+        summary: synthesizedSummary || commitSummary || tidyMemoryText(parsed.summary) || undefined,
         prompts,
         includePromptText: shouldIncludePromptText(state.repoPath),
         fileNotes: synthesizedFileNotes,

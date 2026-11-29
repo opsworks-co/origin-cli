@@ -31,7 +31,9 @@ export type AttributionExportErrorKind =
   /** The range itself is not acceptable; nothing was read. */
   | 'usage'
   /** Git failed: an unresolvable range, not a repository, a broken notes ref, an unreadable note. */
-  | 'git';
+  | 'git'
+  /** OR-51: Origin, which holds Mercurial records, refused the read or could not be reached. */
+  | 'origin-api';
 
 /** A failure of the export itself. Never raised for one commit's unusable note. */
 export class AttributionExportError extends Error {

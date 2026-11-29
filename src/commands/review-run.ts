@@ -78,6 +78,21 @@ function isShallow(cwd: string): string | null {
   try { return git(['rev-parse', '--is-shallow-repository'], cwd); } catch { return null; }
 }
 
+/** The error an agent printed as its answer (claude: `{"is_error":true,"result":"…"}`), one line, else null. */
+export function agentErrorText(stdout: string): string | null {
+  for (const line of stdout.split('\n').reverse()) {
+    const t = line.trim();
+    if (!t.startsWith('{')) continue;
+    try {
+      const v = JSON.parse(t);
+      if (v && v.is_error === true && typeof v.result === 'string' && v.result.trim()) {
+        return v.result.trim().replace(/\s+/g, ' ').slice(0, 300);
+      }
+    } catch { /* not JSON */ }
+  }
+  return null;
+}
+
 /** The remote whose URL names the PR's repo (`owner/name`), else `origin`. */
 export function remoteFor(cwd: string, repoFullName: string | null): string {
   if (!repoFullName) return 'origin';
@@ -375,11 +390,19 @@ export async function runOneReview(runId: string, opts: ReviewRunOptions, deps: 
     const secs = Math.round((Date.now() - started) / 1000);
     const result = parseReviewResult(r.stdout) ?? parseReviewResult(readResultFile(outFile));
     if (!result) {
+      // What the agent itself said went wrong (claude's print-mode envelope),
+      // so the run's error names the cause, not only the exit code.
+      const said = agentErrorText(r.stdout);
       if (/Not logged in|Please run \/login/i.test(r.stdout)) {
         return await fail(`${argv[0]} on this machine is not signed in — run \`${argv[0]} auth login\` once, or \`origin config set reviewerKey team\` to use the team's API key`);
       }
+      // A sign-in that lapsed (a subscription's OAuth session could not be
+      // refreshed) reads differently from one that never happened.
+      if (said && /Failed to authenticate|OAuth|authentication_error|Invalid API key/i.test(said)) {
+        return await fail(`${argv[0]} on this machine is signed out (${said}) — run \`${argv[0]} auth login\` again, or \`origin config set reviewerKey team\` to use the team's API key`);
+      }
       return await fail(r.code !== 0
-        ? `${argv[0]} exited with code ${r.code} and left no answer`
+        ? (said ? `${argv[0]} exited with code ${r.code}: ${said}` : `${argv[0]} exited with code ${r.code} and left no answer`)
         : `${argv[0]} finished but its answer could not be read (no JSON on stdout or in ${path.basename(outFile)})`);
     }
     out.result = result;

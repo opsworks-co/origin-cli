@@ -49,6 +49,7 @@ import {
   applyRewritePairsToState,
   commitTurnOf,
 } from '../session-state.js';
+import { findNonGitVcsRoot } from '../vcs-root.js';
 import { capCommitMessage, captureGitState, captureAgyDiff, getDirtyFiles, createShadowCommit, commitCombiningTips, commitWithInheritedFiles, mergeTreeOf, commitDiffScopedToPrompt, filesChangedSinceShadow, readFileAtRev, isUnsafeGitShowPath, gitIgnoredFiles, sameSha, MAX_DIFF_SIZE, MAX_PROMPT_DIFF_LEN } from '../git-capture.js';
 import { capDiff, fitDiffToBudget } from '../diff-budget.js';
 import { proveReplays, readReflogRewrites, replayedInto, rewriteReaches, type ReflogRewrites, type ReplayProof } from '../rewrite-proof.js';
@@ -203,6 +204,9 @@ import { detectContention, contentionAdvice } from '../checkout-contention.js';
 import { filesWrittenDuring, turnIdsInJournal } from '../write-journal.js';
 import { parseSessionLimits, buildDurationBlockMessage, sendDesktopNotification } from '../session-limits.js';
 import { handleAgentNotificationHook } from '../agent-notify.js';
+import { copilotCodeMapHint, cursorCodeMapHint, devinCodeMapHint } from '../codemap/cursor-hint.js';
+import { agyPreInvocationOutput } from '../codemap/agy-hint.js';
+import { variantAllowsFileCards } from '../context-variant.js';
 import {
   BUDGET_BLOCKING_AGENTS,
   writeBudgetLockNotice,
@@ -215,7 +219,7 @@ import { execFileSync, spawn } from 'child_process';
 import { toRepoRelative } from '../transcript-watch.js';
 import { InheritedTooLarge, inheritedBaseline, inheritedBeforeStates, inheritedFileSources, type InheritedWindowDeps } from '../inherited-window-baseline.js';
 import { gitLeftBlobsForTurn, readBlobContent } from '../git-moved-files.js';
-import { renderFileDiff } from '../write-journal-diff.js';
+import { renderFileDiff, withGitLineEndings } from '../write-journal-diff.js';
 import { countDiffLines } from '../transcript-adapters.js';
 import fs from 'fs';
 import path from 'path';
@@ -3097,11 +3101,13 @@ export function buildOriginFrameworkGuidance(): string {
     '',
     '  [Origin: Intent] <one sentence on WHY you\'re making this change>',
     '  [Origin: Decision] <choice you made> — <why>',
-    '  [Origin: Open] <work someone still has to do — it becomes a TODO ticket on the Issues tab, so a caveat or an observation goes in Verify or your prose instead>',
+    '  [Origin: Open] <P1, P2, P3 or P4> <short title of work someone still has to do> — <what is wrong or wanted, where it is, and how to tell it is done>',
     '  [Origin: Verify] <something a human reviewer should check>',
     '  [Origin: Closes] <id of an open TODO above that this change finishes>',
     '',
     'Filled example: [Origin: Decision] used bcrypt over argon2 — broader Node compatibility.',
+    '',
+    'Every [Origin: Open] becomes a task card on the Issues tab that someone with none of your context picks up — so a caveat or an observation goes in Verify or your prose instead. Start it with its priority: P1 critical (broken or losing data now), P2 high (a real bug, or it blocks other work), P3 normal, P4 low (nice to have). Then a short title, a dash, and the card body: what is wrong or wanted, where (files, functions), and how to tell it is done. Make it self-contained: name the concrete subject, not "fix that"/"it should …" — a vague or deictic item is dropped as noise. Filled example: [Origin: Open] P2 Retry loop double-sends on a timeout — sendWithRetry in src/queue/retry.ts re-enqueues before the first attempt is cancelled; done when the timeout test sees one delivery. When you have the add_todo tool, use it instead: it takes the same card with a full Markdown description.',
     '',
     '[Origin: Closes] is the only marker that looks BACKWARDS — at the open TODOs listed above, which are what earlier sessions left unfinished. Emit it in the turn you finish the item, naming its id. Origin records it at Stop as a claim and confirms it when the change reaches the default branch. If you find it was ALREADY done and change nothing, name what did it on the same line — `[Origin: Closes] <id> — already done in <commit sha or #PR>` — and it closes as soon as that is on the default branch. If the leftover is already on the default branch, also run `origin todo done <id>` so the list updates immediately.',
     '',
@@ -3341,7 +3347,10 @@ export function sameDir(a?: string | null, b?: string | null): boolean {
 // captures work routes through here, and its failure mode is silent — an ABORT
 // in the log and a turn that never reaches the dashboard.
 export function findStateForHook(hookCwd: string, claudeSessionId?: string, agentSlug?: string, strictIdentity = false): { state: SessionState; saveCwd: string } | null {
-  const repoPath = discoverGitRoot(hookCwd) || hookCwd;
+  // OR-70 R8: a session in a Mercurial repository or a Subversion working
+  // copy is stored at that root (session-start), so a hook fired in a
+  // subdirectory looks there too.
+  const repoPath = discoverGitRoot(hookCwd) || findNonGitVcsRoot(hookCwd)?.root || hookCwd;
 
   // Scan ONCE and reuse. This used to call listActiveSessions twice purely to
   // log the counts, then step 2 below called it a third time for the real work.
@@ -4295,7 +4304,8 @@ export function diffMeasuredFromGitLeft(
     } else {
       try {
         const abs = path.join(repoPath, file);
-        after = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf-8') : null;
+        // `before` is a blob (git's line endings); the working file may be CRLF.
+        after = withGitLineEndings(before, fs.existsSync(abs) ? fs.readFileSync(abs, 'utf-8') : null);
       } catch { after = null; }
     }
     const section = renderFileDiff({ file, before, after }, Number.MAX_SAFE_INTEGER);
@@ -5812,7 +5822,7 @@ export async function hooksCommand(event: string, agentSlug?: string): Promise<v
   //
   // Neutralize this for CODEX ONLY. Other agents keep exact exit semantics —
   // notably the intentional `process.exit(2)` budget/session-limit blocks, which
-  // are gated on BUDGET_BLOCKING_AGENTS (claude-code, gemini) and so never fire
+  // are gated on BUDGET_BLOCKING_AGENTS (claude-code, gemini, devin) and so never fire
   // for codex anyway. stdout (context injection) is untouched; only the exit
   // code is forced to 0.
   if (agentSlug === 'codex') {
@@ -5855,6 +5865,52 @@ async function runHookEvent(event: string, agentSlug?: string): Promise<void> {
         debugLog(event, 'agent notification', r);
       }
     } catch { /* never fail the agent */ }
+    debugLog(event, '=== HOOK COMPLETE ===');
+    return;
+  }
+
+  // Cursor's preToolUse (matcher Shell|Grep): the code map's answer for a
+  // searched name, and nothing else. No capture, no session state, no git, no
+  // network, so it adds no work beyond the node start. Printing nothing lets
+  // Cursor run the tool unchanged; `additional_context` is the field Cursor
+  // shows the agent (codemap/cursor-hint.ts).
+  if (event === 'code-map-hint') {
+    try {
+      const input = await readHookInput();
+      // Each agent reads the answer from a different field (checked with the
+      // real agents): Cursor's preToolUse `additional_context`, Copilot's
+      // preToolUse top-level `additionalContext`, Devin's PostToolUse
+      // `hookSpecificOutput.additionalContext`.
+      let text: string | null = null;
+      if (variantAllowsFileCards()) {
+        if (agentSlug === 'cursor') {
+          text = cursorCodeMapHint(input);
+          if (text) process.stdout.write(JSON.stringify({ additional_context: text }));
+        } else if (agentSlug === 'copilot') {
+          text = copilotCodeMapHint(input);
+          if (text) process.stdout.write(JSON.stringify({ additionalContext: text }));
+        } else if (agentSlug === 'devin') {
+          text = devinCodeMapHint(input, process.env.DEVIN_PROJECT_DIR || process.cwd());
+          if (text) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } }));
+        }
+      }
+      debugLog(event, text ? 'code map hint injected' : 'no hint', { tool: input?.tool_name ?? input?.toolName });
+    } catch { /* never fail the agent */ }
+    debugLog(event, '=== HOOK COMPLETE ===');
+    return;
+  }
+
+  // agy's PreInvocation (before the model's next step): hand over the code map
+  // answers its PreToolUse queued, as one ephemeralMessage. agy parses the
+  // reply as ONE JSON object, so it is always written, `{}` when there is
+  // nothing, and nothing else ever reaches stdout (codemap/agy-hint.ts).
+  if (agentSlug === 'antigravity' && event === 'pre-invocation') {
+    let out = '{}';
+    try {
+      out = agyPreInvocationOutput(await readHookInput());
+      debugLog(event, out === '{}' ? 'no hint' : 'code map hint delivered');
+    } catch { /* still answer agy */ }
+    process.stdout.write(out + '\n');
     debugLog(event, '=== HOOK COMPLETE ===');
     return;
   }

@@ -785,3 +785,60 @@ describe('a write the journal missed', () => {
     expectSelfConsistent(cap);
   });
 });
+
+// A checkout with `core.autocrlf` (every Windows clone by default) holds CRLF
+// in the working tree and LF in git. The journal snapshots the working file,
+// the before-state of a turn's first write comes from git's blob, and the two
+// then share no line: session 9ead5013 turn 3 added 8 lines to
+// `repo_edit.mako` and was recorded as `@@ -1,103 +1,111 @@`, every old line
+// removed and every new one added with a trailing CR. AI Blame showed the
+// whole file struck through under itself.
+describe('a CRLF working file measured from git\'s LF blob', () => {
+  const SHA = 'a'.repeat(40);
+  const lf = 'one\ntwo\nthree\n';
+  const crlfEdited = 'one\r\ntwo\r\nNEW\r\nthree\r\n';
+
+  it('is the turn\'s edit alone, not the whole file', () => {
+    const cap = capture(t('T1', 1) + w('page.mako', 2, put(crlfEdited)), 'T1', {
+      baselineSha: SHA, readAtRev: () => lf,
+    })!;
+    expect(cap.filesChanged).toEqual(['page.mako']);
+    expect(cap.linesAdded).toBe(1);
+    expect(cap.linesRemoved).toBe(0);
+    expect(cap.diff).toContain('+NEW');
+    expect(cap.diff).not.toContain('\r');
+    expectSelfConsistent(cap);
+  });
+
+  it('a CRLF file the turn only touched nets to nothing', () => {
+    const cap = capture(t('T1', 1) + w('page.mako', 2, put('one\r\ntwo\r\nthree\r\n')), 'T1', {
+      baselineSha: SHA, readAtRev: () => lf,
+    })!;
+    expect(cap.filesChanged).toEqual([]);
+    expect(cap.diff).toBe('');
+  });
+
+  it('an inherited before-state in LF is matched the same way', () => {
+    const cap = capture(t('T1', 1) + w('page.mako', 2, put(crlfEdited)), 'T1', {
+      beforeOverrides: new Map([['page.mako', lf]]),
+    })!;
+    expect(cap.linesAdded).toBe(1);
+    expect(cap.linesRemoved).toBe(0);
+  });
+
+  it('a file that is CRLF in git too keeps its CRs and its real diff', () => {
+    const cap = capture(t('T1', 1) + w('page.mako', 2, put(crlfEdited)), 'T1', {
+      baselineSha: SHA, readAtRev: () => 'one\r\ntwo\r\nthree\r\n',
+    })!;
+    expect(cap.linesAdded).toBe(1);
+    expect(cap.linesRemoved).toBe(0);
+    expect(cap.diff).toContain('+NEW\r');
+  });
+
+  it('two journal snapshots are compared as written: a turn that converts the endings changed every line', () => {
+    const log = t('T1', 1) + w('page.mako', 2, put(lf)) + t('T2', 3) + w('page.mako', 4, put('one\r\ntwo\r\nthree\r\n'));
+    const cap = capture(log, 'T2')!;
+    expect(cap.linesAdded).toBe(3);
+    expect(cap.linesRemoved).toBe(3);
+  });
+});

@@ -6,7 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { issueLaunchUrl, parseIssueLaunchUrl } from '../issue-prompt.js';
-import { candidateCheckouts, findCheckout, isRepeatLaunch, nearbyCheckouts, launchScript, backgroundStartLine, raceCommandLine, cloudCommandLine, remoteNames, selfCommand, type FindCheckoutDeps } from '../url-handler.js';
+import { candidateCheckouts, findCheckout, noCheckoutDetail, reportNoCheckout, isRepeatLaunch, nearbyCheckouts, launchScript, backgroundStartLine, raceCommandLine, cloudCommandLine, remoteNames, selfCommand, type FindCheckoutDeps } from '../url-handler.js';
 
 function gitDir(): string {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'origin-launch-'));
@@ -26,6 +26,10 @@ describe('launch links', () => {
     const bg = issueLaunchUrl('cmrepo123', 'e2069d70', 'codex', null, { background: true });
     expect(bg).toBe('getorigin://issue/start?repo=cmrepo123&issue=e2069d70&agent=codex&background=1');
     expect(parseIssueLaunchUrl(bg)).toMatchObject({ background: true, worktree: true });
+    // A model from the Start dialog: a plain id only.
+    expect(parseIssueLaunchUrl('getorigin://issue/start?repo=r1&issue=ISS-1&agent=claude&model=claude-opus-5-5')?.model).toBe('claude-opus-5-5');
+    expect(parseIssueLaunchUrl('getorigin://issue/start?repo=r1&issue=ISS-1&agent=claude&model=%24(id)')).not.toHaveProperty('model');
+    expect(parseIssueLaunchUrl('getorigin://issue/start?repo=r1&issue=ISS-1&agent=cursor&model=composer-2.5')?.model).toBe('composer-2.5');
   });
 
   it('refuses anything that is not a plain id', () => {
@@ -122,6 +126,11 @@ describe('the launch script', () => {
     expect(s).toContain("--agent '\\''claude'\\'' --worktree;");
   });
 
+  it('passes --model through', () => {
+    const s = launchScript('/r', { repoId: 'r', shortId: 'x1', agent: 'claude', repoName: null, worktree: true, background: false, model: 'claude-opus-5-5' }, ['n', 'o']);
+    expect(s).toContain("--agent '\\''claude'\\'' --worktree --model claude-opus-5-5;");
+  });
+
   it('first unsets an inherited agent session', () => {
     const s = launchScript('/r', { repoId: 'r', shortId: 'x1', agent: 'claude', repoName: null, worktree: false, background: false }, ['n', 'o']);
     const lines = s.split('\n');
@@ -179,5 +188,32 @@ describe('a cloud link', () => {
   });
   it('leaves --env off a link without one, so the CLI finds the repo\'s', () => {
     expect(cloudCommandLine({ repoId: 'r', shortId: 'ISS-7', runner: 'codex', env: null, repoName: null }, ['n', 'o'])).toBe("'n' 'o' issue cloud 'ISS-7' --runner 'codex'");
+  });
+});
+
+describe('a Start that finds no checkout', () => {
+  const req = parseIssueLaunchUrl(issueLaunchUrl('r-1', 'ori-7', 'claude', 'acme/app', { background: true }))!;
+
+  it('tells the issue it did not start, and why', async () => {
+    const calls: unknown[][] = [];
+    expect(await reportNoCheckout(req, 'artems-mac', async (...a) => { calls.push(a); return {}; })).toBe('told ori-7 it did not start: no checkout');
+    expect(calls).toHaveLength(1);
+    const [repoId, shortId, data] = calls[0] as [string, string, any];
+    expect([repoId, shortId]).toEqual(['r-1', 'ori-7']);
+    expect(data).toMatchObject({ agent: 'claude', branch: null, background: true, hostname: 'artems-mac', status: 'not_started' });
+    expect(data.detail).toContain('No checkout of acme/app on artems-mac');
+    expect(data.detail).toContain('`origin issue start ori-7 --agent claude --background` once');
+    // One line, so the issue banner (the note's last line) shows all of it.
+    expect(data.detail).not.toContain('\n');
+    expect(data.detail.length).toBeLessThan(300);
+  });
+
+  it('does not throw when the report fails', async () => {
+    expect(await reportNoCheckout(req, 'h', async () => { throw new Error('offline'); })).toBe('could not tell ori-7 it did not start: offline');
+  });
+
+  it('names the repo by id when the link has no name', () => {
+    const bare = parseIssueLaunchUrl(issueLaunchUrl('r-9', 'ori-1', 'codex'))!;
+    expect(noCheckoutDetail(bare, 'h')).toMatch(/^No checkout of r-9 on h, so no agent started\. /);
   });
 });

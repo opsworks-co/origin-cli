@@ -135,7 +135,10 @@ function replayHeaders(reqOpts?: { payloadCapabilities?: readonly string[] }): R
   return reqOpts?.payloadCapabilities ? payloadCapabilityHeaders(reqOpts.payloadCapabilities) : {};
 }
 
-export async function request(path: string, opts: RequestInit = {}, timeoutMs?: number) {
+/** The code map's two upload calls: a first prod upload outlasts the 8 s hook default. */
+const CODEMAP_CALL_TIMEOUT_MS = 120_000;
+
+export async function request(path: string, opts: RequestInit = {}, timeoutMs?: number, ropts: { quiet?: boolean } = {}) {
   const config = getConfig();
   let res: Response;
   try {
@@ -152,12 +155,16 @@ export async function request(path: string, opts: RequestInit = {}, timeoutMs?: 
       },
     }, timeoutMs);
   } catch (err: any) {
-    writeAuthStatus({
-      state: 'unreachable',
-      lastCheckedAt: new Date().toISOString(),
-      keyPrefix: config.apiKey?.slice(0, 14),
-      message: err?.message || 'network error',
-    });
+    // `quiet`: a slow background call (the code map upload) timing out says nothing about the
+    // server being down, and the flag would warn on every prompt until some other call cleared it.
+    if (!ropts.quiet) {
+      writeAuthStatus({
+        state: 'unreachable',
+        lastCheckedAt: new Date().toISOString(),
+        keyPrefix: config.apiKey?.slice(0, 14),
+        message: err?.message || 'network error',
+      });
+    }
     throw err;
   }
   if (!res.ok) {
@@ -257,6 +264,21 @@ export const api = {
     if (q.content) params.set('content', q.content);
     return request(`/api/repos/why/resolve?${params.toString()}`);
   },
+  // Code map: both calls get 120 s (a first upload is megabytes) and are quiet (a timeout leaves auth-status alone). Upload the default branch's map (see codemap/upload.ts). `missing` says which blob facts the server lacks.
+  codemapMissing: (body: { remote: string; path: string; blobShas: string[]; schemaVersion?: number }) =>
+    request('/api/repos/codemap/missing', { method: 'POST', body: JSON.stringify(body) }, CODEMAP_CALL_TIMEOUT_MS, { quiet: true }) as Promise<{ repoId: string; missing: string[] }>,
+  codemapUpload: (body: Record<string, unknown>) =>
+    request('/api/repos/codemap/upload', { method: 'POST', body: JSON.stringify(body) }, CODEMAP_CALL_TIMEOUT_MS, { quiet: true }) as Promise<{ repoId: string; stored: number; snapshot: boolean }>,
+  // Read the uploaded map back, for a checkout with no local one (codemap/remote.ts): the snapshot's path -> blob map, then facts by blob.
+  codemapSnapshot: (body: { remote: string; path: string; branch?: string }) =>
+    request('/api/repos/codemap/snapshot', { method: 'POST', body: JSON.stringify(body) }, CODEMAP_CALL_TIMEOUT_MS, { quiet: true }) as Promise<{
+      repoId: string;
+      snapshot: { id: string; branch: string; commitSha: string; createdAt: string; notMapped: number; files: Record<string, string> } | null;
+    }>,
+  codemapFacts: (body: { remote: string; path: string; blobShas: string[] }) =>
+    request('/api/repos/codemap/facts', { method: 'POST', body: JSON.stringify(body) }, CODEMAP_CALL_TIMEOUT_MS, { quiet: true }) as Promise<{
+      facts: { blobSha: string; schemaVersion: number; payload: string }[];
+    }>,
   getWhy: (repoId: string, q: { sha: string; file?: string; content?: string }) => {
     const params = new URLSearchParams({ sha: q.sha });
     if (q.file) params.set('file', q.file);
@@ -285,10 +307,25 @@ export const api = {
     request(`/api/repos/${encodeURIComponent(repoId)}/issues/${encodeURIComponent(shortId)}`, { method: 'PATCH', body: JSON.stringify(data) }),
   // An agent run on the issue, for the Start dialog's live status: reported
   // when the agent launches, and again when it exits.
-  startIssueRun: (repoId: string, shortId: string, data: { agent: string; branch: string | null; background: boolean; hostname: string; status?: 'not_started'; detail?: string }, timeoutMs = 5000) =>
+  // `runId`: the run a Runner claimed from the Start menu (`issue start --run-id`) — that row becomes this run.
+  startIssueRun: (repoId: string, shortId: string, data: { agent: string; branch: string | null; background: boolean; hostname: string; status?: 'not_started'; detail?: string; runId?: string }, timeoutMs = 5000) =>
     request(`/api/repos/${encodeURIComponent(repoId)}/issues/${encodeURIComponent(shortId)}/runs`, { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
   endIssueRun: (repoId: string, shortId: string, runId: string, data: { status: 'done' | 'failed' | 'timed_out'; exitCode: number; detail: string | null }, timeoutMs = 5000) =>
     request(`/api/repos/${encodeURIComponent(repoId)}/issues/${encodeURIComponent(shortId)}/runs/${encodeURIComponent(runId)}`, { method: 'PATCH', body: JSON.stringify(data) }, timeoutMs),
+  // A runner's git credential helper (runner-git-access.ts): Origin's
+  // read-only, one-hour token for a GitHub repo the asker may read in Origin,
+  // or with `host` the login and token of the workspace's connection to that
+  // RhodeCode server (for a runner whose owner administers the workspace).
+  runnerGitToken: (repo: string, host?: string, timeoutMs = 15000) =>
+    request('/api/runners/git-token', { method: 'POST', body: JSON.stringify(host ? { repo, host } : { repo }) }, timeoutMs) as Promise<{ token?: string; expiresAt?: string; repo?: string; username?: string }>,
+  // A machine runner's run, before it pushes: Origin's short-lived token for
+  // this one repo, or { token: null, reason } (apps/api services/issue-run-push-token.ts).
+  issueRunPushToken: (repoId: string, shortId: string, runId: string, timeoutMs = 15000) =>
+    request(`/api/repos/${encodeURIComponent(repoId)}/issues/${encodeURIComponent(shortId)}/runs/${encodeURIComponent(runId)}/push-token`, { method: 'POST', body: '{}' }, timeoutMs) as Promise<{ token: string | null; expiresAt?: string; repo?: string; username?: string; host?: string; reason?: string }>,
+  // Once a background run's agent exited: start the issue again? Yes when the
+  // run stopped on a question auto-answer took (apps/api services/issue-auto-restart.ts).
+  issueRunAutoRestart: (repoId: string, shortId: string, runId: string, timeoutMs = 5000) =>
+    request(`/api/repos/${encodeURIComponent(repoId)}/issues/${encodeURIComponent(shortId)}/runs/${encodeURIComponent(runId)}/auto-restart`, {}, timeoutMs) as Promise<{ restart: boolean; pending?: boolean; reason: string; agent?: string; branch?: string | null }>,
   // Reviewer agents (`origin review run`, review-run.ts): the run's packet —
   // the PR, the reviewer and the whole prompt — then its start here and its
   // findings. Same auth as everything else: the person's own key.
@@ -311,8 +348,22 @@ export const api = {
     request('/api/reviewers/runner/claim', { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
   // The runner says it is alive and what it is (Settings → Runners) and learns
   // how many runs at once the dashboard allows. A 404 from an older server.
-  runnerHello: (data: { machineId: string; version: string | null; parallel: number; mode: 'all' | 'no_local_ci' | 'local_ci_only'; repos: string[]; scope?: 'mine' | 'workspace'; host?: { label: string; url?: string } }, timeoutMs = 10000) =>
+  // `origin review runner use-runner-key` (commands/runner-key.ts): trade this box's
+  // personal key for a runner key bound to its runner (apps/api services/runner-key.ts).
+  runnerKey: (machineId: string, revokeCurrent: boolean, timeoutMs = 15000) =>
+    request('/api/runners/runner-key', { method: 'POST', body: JSON.stringify({ machineId, revokeCurrent }) }, timeoutMs) as Promise<{ apiKey?: string; runnerId?: string; revoked?: boolean; error?: string }>,
+  runnerHello: (data: { machineId: string; version: string | null; parallel: number; mode: 'all' | 'no_local_ci' | 'local_ci_only'; repos: string[]; scope?: 'mine' | 'workspace'; host?: { label: string; url?: string }; agents?: Array<{ agent: string; usable: boolean; problem: string | null }>; cloneErrors?: Array<{ name: string; error: string }> }, timeoutMs = 10000) =>
     request('/api/runners/hello', { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
+  // The web's Start menu: an issue run someone queued for this machine, and how its launch went.
+  claimIssueRun: (data: { machineId: string; repos: string[]; raceArms?: boolean; models?: boolean }, timeoutMs = 10000) =>
+    request('/api/runners/issue-runs/claim', { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
+  reportIssueRunLaunch: (runId: string, data: { ok: boolean; output: string }, timeoutMs = 15000) =>
+    request(`/api/runners/issue-runs/${encodeURIComponent(runId)}/launched`, { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
+  // "Switch off" on the dashboard: a revert someone queued for their own runner, and how it went.
+  claimRevertRun: (data: { machineId: string; repos: string[] }, timeoutMs = 10000) =>
+    request('/api/runners/revert-runs/claim', { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
+  reportRevertRun: (runId: string, data: { machineId: string; ok: boolean; pushed?: boolean; branch?: string; commitSha?: string; conflicts?: string[]; message?: string }, timeoutMs = 15000) =>
+    request(`/api/runners/revert-runs/${encodeURIComponent(runId)}/result`, { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
   // The runner process is still driving its run (so another daemon's claim leaves it alone).
   heartbeatReviewRunner: (data: { machineId: string; instance: string }, timeoutMs = 10000) =>
     request('/api/reviewers/runner/heartbeat', { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
@@ -335,10 +386,12 @@ export const api = {
     request(`/api/orchestrator/scopes/${encodeURIComponent(scopeId)}/approve`, { method: 'POST' }, 30000),
   discardScope: (scopeId: string) =>
     request(`/api/orchestrator/scopes/${encodeURIComponent(scopeId)}/discard`, { method: 'POST' }),
-  claimLocalCheck: (data: { machineId: string; repos: string[]; host?: { label: string; url?: string } }, timeoutMs = 10000) =>
+  claimLocalCheck: (data: { machineId: string; repos: string[]; host?: { label: string; url?: string }; capabilities?: string[] }, timeoutMs = 10000) =>
     request('/api/ci/local/claim', { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
   reportLocalCheck: (checkId: string, data: Record<string, unknown>, timeoutMs = 30000) =>
     request(`/api/ci/local/${encodeURIComponent(checkId)}/result`, { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
+  reportPipelineProgress: (jobId: string, data: { step: number; of: number; name: string }, timeoutMs = 10000) =>
+    request(`/api/ci/local/${encodeURIComponent(jobId)}/progress`, { method: 'POST', body: JSON.stringify(data) }, timeoutMs),
   // A run still going, with what it is waiting on (a cloud task's id): `origin issue cloud`.
   noteIssueRun: (repoId: string, shortId: string, runId: string, detail: string, timeoutMs = 5000) =>
     request(`/api/repos/${encodeURIComponent(repoId)}/issues/${encodeURIComponent(shortId)}/runs/${encodeURIComponent(runId)}`, { method: 'PATCH', body: JSON.stringify({ status: 'started', detail }) }, timeoutMs),
@@ -369,6 +422,9 @@ export const api = {
   // instead of guessing from the key. A dry run: the server creates nothing.
   previewRoute: (data: { repoPath: string; repoUrl?: string; recentShas?: string[] }) =>
     request('/api/mcp/route-preview', { method: 'POST', body: JSON.stringify(data) }),
+  // An issue run's pushed branch (issue-publish.ts openHostPullRequest): its open PR, if it has one.
+  pullRequestDraft: (repoId: string, head: string) =>
+    request(`/api/repos/${encodeURIComponent(repoId)}/pull-requests/draft?head=${encodeURIComponent(head)}`, {}, 30_000) as Promise<{ existingPr?: { id: string; number: number; url: string } | null }>,
   // `origin pr create`: the server opens it on the repo's host and answers { id, number, url }.
   openPullRequest: (repoId: string, data: { head: string; base?: string; title: string; body: string; draft: boolean }) =>
     request(`/api/repos/${encodeURIComponent(repoId)}/pull-requests`, { method: 'POST', body: JSON.stringify(data) }, 60_000),
@@ -391,6 +447,10 @@ export const api = {
       `/api/mcp/push-check${agentSlug ? `?agentSlug=${encodeURIComponent(agentSlug)}` : ''}`,
       signal ? { signal } : {},
     ),
+  // OR-108: the RhodeCode hosts that govern prompts for this key
+  // (rhodecode-governance.ts caches the answer). Bounded: runs from hooks.
+  rhodeCodeGovernance: (timeoutMs?: number) =>
+    request('/api/mcp/rhodecode-governance', {}, timeoutMs) as Promise<{ hosts?: string[] }>,
   // Ask the server to re-read this repo's memory notes off the git host, right
   // after the CLI pushed them. Hosts send no webhook for refs/notes/*, so this
   // is the only prompt the dashboard gets between branch pushes. Bounded by
@@ -579,6 +639,12 @@ export const api = {
     }
     const res = await request('/api/mcp/commits/ingest', { method: 'POST', body: JSON.stringify(data), headers: replayHeaders(reqOpts) }, reqOpts?.timeoutMs);
     assertObj(res, 'ingestCommits');
+    return res;
+  },
+  /** OR-51: publish a Mercurial changeset's canonical v1 record (hg-attribution.ts). */
+  publishRevisionAttribution: async (data: Record<string, unknown>, reqOpts?: { timeoutMs?: number }) => {
+    const res = await request('/api/mcp/attribution/revisions', { method: 'POST', body: JSON.stringify(data) }, reqOpts?.timeoutMs ?? 8_000);
+    assertObj(res, 'publishRevisionAttribution');
     return res;
   },
   attachRepo: async (id: string, repoPath: string, repoUrl?: string) => {

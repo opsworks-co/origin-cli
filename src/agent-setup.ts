@@ -176,10 +176,24 @@ export function geminiStatus(deps: Pick<ProbeDeps, 'readFile' | 'env' | 'home'>)
   return { signedIn: creds ? true : null, account: active, plan: null, method: type };
 }
 
-/** Copilot keeps its token in the credential store and has no status command. */
-export function copilotStatus(env: NodeJS.ProcessEnv): Pick<AgentSetupStatus, 'signedIn' | 'account' | 'plan' | 'method'> {
+/**
+ * Copilot has no status command and keeps its token in the credential store,
+ * but `copilot login` records the signed-in user in ~/.copilot/config.json
+ * (a `//` comment header, then JSON). A token in the environment also works.
+ */
+export function copilotStatus(deps: Pick<ProbeDeps, 'readFile' | 'env' | 'home'>): Pick<AgentSetupStatus, 'signedIn' | 'account' | 'plan' | 'method'> {
+  const env = deps.env;
   const token = env.COPILOT_GITHUB_TOKEN ? 'COPILOT_GITHUB_TOKEN' : env.GH_TOKEN ? 'GH_TOKEN' : env.GITHUB_TOKEN ? 'GITHUB_TOKEN' : null;
-  return token ? { signedIn: true, account: null, plan: null, method: token } : { signedIn: null, account: null, plan: null, method: null };
+  if (token) return { signedIn: true, account: null, plan: null, method: token };
+  const config = parseJson(deps.readFile(path.join(deps.home, '.copilot', 'config.json')));
+  const users = Array.isArray(config?.loggedInUsers) ? config.loggedInUsers : [];
+  const last = config?.lastLoggedInUser;
+  const user = users.find((u: any) => u?.login && u.login === last?.login && u.host === last?.host) ?? users.find((u: any) => short(u?.login));
+  const login = short(user?.login);
+  if (!login) return { signedIn: null, account: null, plan: null, method: null };
+  let host: string | null = null;
+  try { host = new URL(String(user.host)).hostname; } catch { /* no host */ }
+  return { signedIn: true, account: login, plan: null, method: !host || host === 'github.com' ? 'GitHub' : short(host) };
 }
 
 /** Antigravity's CLI has no status command; its OAuth token file exists once signed in. */
@@ -256,7 +270,7 @@ export async function probeAgent(agent: SetupAgent, deps: ProbeDeps): Promise<Ag
         break;
       }
       case 'gemini': auth = geminiStatus(deps); break;
-      case 'copilot': auth = copilotStatus(deps.env); break;
+      case 'copilot': auth = copilotStatus(deps); break;
       case 'antigravity': auth = antigravityStatus(deps); break;
     }
   } catch { auth = NONE; }
@@ -289,7 +303,7 @@ export async function checkAgents(deps: ProbeDeps = defaultProbeDeps(), agents: 
  * Agents with no login command open interactively, where they ask to sign in
  * (`note` says how).
  */
-export function loginSteps(agent: SetupAgent, switchAccount = false): { steps: string[][]; signOut: number; note: string | null } {
+export function loginSteps(agent: SetupAgent, switchAccount = false, background = false): { steps: string[][]; signOut: number; note: string | null } {
   const bin = AGENT_BINARIES[agent];
   const out = (argv: string[]) => (switchAccount ? [argv] : []);
   const pair = (logout: string[][], login: string[][], note: string | null = null) => ({ steps: [...logout, ...login], signOut: logout.length, note });
@@ -298,20 +312,33 @@ export function loginSteps(agent: SetupAgent, switchAccount = false): { steps: s
     case 'codex': return pair(out([bin, 'logout']), [[bin, 'login']]);
     case 'cursor': return pair(out([bin, 'logout']), [[bin, 'login']]);
     case 'devin': return pair(out([bin, 'auth', 'logout']), [[bin, 'auth', 'login']]);
-    case 'copilot': return pair([], [[bin, 'login']]);
+    // With no terminal, the device-code flow's code would show nowhere: force the browser flow.
+    case 'copilot': return pair([], [background ? [bin, 'login', '--web-flow'] : [bin, 'login']]);
     case 'gemini': return pair([], [[bin]], 'Gemini has no login command: type /auth to sign in (or switch account), then /quit.');
     case 'antigravity': return pair([], [[bin]], 'Antigravity has no login command: sign in when it asks, then exit with /quit or Ctrl+C.');
   }
 }
 
+/**
+ * Agents whose login is a browser flow that comes back to a local callback, so
+ * it needs no terminal: `origin agents login --background` runs it with no
+ * window. Gemini and Antigravity only sign in inside their own interactive
+ * app, so they still open a terminal.
+ */
+export function signsInWithoutTerminal(agent: SetupAgent): boolean {
+  return agent !== 'gemini' && agent !== 'antigravity';
+}
 
 /**
  * What a Settings → Agents link asks for:
  *   getorigin://agents/check                         refresh the report, headless
- *   getorigin://agents/login?agent=<agent>[&switch=1] the agent's login, in a terminal
+ *   getorigin://agents/login?agent=<agent>[&switch=1] the agent's login — in the
+ *                                                    background, or a terminal
+ *                                                    for Gemini / Antigravity
  * Any page can open a getorigin:// link, so it carries only an agent from the
- * fixed list: the most a hostile one can do is open a visible terminal running
- * a fixed login command, or refresh this report to your own Origin.
+ * fixed list: the most a hostile one can do is start a fixed login command
+ * (which opens the agent's sign-in page in your browser, or a terminal), or
+ * refresh this report to your own Origin.
  */
 export type AgentSetupLink = { action: 'check' } | { action: 'login'; agent: SetupAgent; switchAccount: boolean };
 

@@ -123,6 +123,11 @@ describe('a config left behind by an older CLI', () => {
     // Stop is flat — a wrapper here is the bug.
     expect(typeof cfg.origin.Stop[0].command).toBe('string');
     expect(cfg.origin.Stop[0].hooks).toBeUndefined();
+    // PreInvocation (the code map hint's delivery) is flat too, like Stop.
+    expect(cfg.origin.PreInvocation).toHaveLength(1);
+    expect(cfg.origin.PreInvocation[0].command).toContain('hooks antigravity pre-invocation');
+    expect(cfg.origin.PreInvocation[0].hooks).toBeUndefined();
+    expect(cfg.origin.PreInvocation[0].matcher).toBeUndefined();
   });
 
   it('reads as ok once repaired, and repairing again is a no-op', () => {

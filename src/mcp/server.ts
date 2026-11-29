@@ -35,12 +35,15 @@ import { originRequest, fetchPolicies, startSession, endSession, updateSession, 
 import { getGitRoot } from '../session-state.js';
 import { gitOrNull } from '../utils/exec.js';
 import { getFileContext } from './file-context.js';
+import { runEndSessionTool } from './session-end.js';
 import { getRepoMemory } from './repo-memory.js';
 import { HISTORY_KINDS, searchHistory, type HistoryKind } from '../history-search.js';
 import { addTodoTool, closeTodoTool, recordDecisionTool, resolveCaptureSession } from './memory-write.js';
 import { createTaskQueue } from './task-queue.js';
 import { readSessionClaims, dropSessionClaim } from '../issue-link.js';
 import { getOpenTodos } from '../todo.js';
+import { findSymbolTool, getCodeMapTool, getSymbolContextTool } from '../codemap/context.js';
+import { ensureDashboardMap } from '../codemap/remote.js';
 
 interface PolicyData {
   id: string;
@@ -277,7 +280,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           linesAdded: { type: 'number', description: 'Lines of code added' },
           linesRemoved: { type: 'number', description: 'Lines of code removed' },
           costUsd: { type: 'number', description: 'Estimated cost in USD' },
-          filesChanged: { type: 'string', description: 'JSON array of changed file paths' },
+          filesChanged: { type: 'string', description: 'JSON array of changed file paths, e.g. ["src/a.ts","src/b.ts"]. Anything else fails the call and leaves the session open.' },
           durationMs: { type: 'number', description: 'Session duration in milliseconds' },
         },
         required: ['sessionId', 'summary'],
@@ -365,6 +368,43 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: 'get_code_map',
+      description: "What is this code? An overview of the repo's structure from Origin's local code map: file, symbol and language counts, the biggest directories, the most imported files, and entry points. Use it to orient before reading code. Complements get_file_context (that answers WHY a file looks the way it does) and get_repo_memory (the state of the PROJECT). Reads the local map built by `origin map build` (offline). With no local map yet, it answers from the map of the default branch uploaded to the Origin dashboard (downloaded once, then cached) and says so in `source`. Returns an error line if neither exists.",
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          repo_path: { type: 'string', description: "Path to the git repository (defaults to the server's working directory)" },
+        },
+      },
+    },
+    {
+      name: 'find_symbol',
+      description: "Where is X? Find functions, classes and other symbols by name (case-insensitive substring) in the repo's local code map; returns file, kind and line range, exact and exported matches first. Use it instead of grepping for a definition. Complements get_file_context (why) and get_repo_memory (project state). Reads the local map (offline); with none yet, the dashboard's map of the default branch, marked by `source`.",
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          query: { type: 'string', description: 'Symbol name or part of it, e.g. "parseConfig"' },
+          limit: { type: 'number', description: 'Most hits to return (default 20, max 100)' },
+          repo_path: { type: 'string', description: "Path to the git repository (defaults to the server's working directory)" },
+        },
+        required: ['query'],
+      },
+    },
+    {
+      name: 'get_symbol_context',
+      description: "What calls this, what does it call, and who wrote it? For a file (or one symbol in it) returns what it imports, what imports it, calls out and calls in from the local code map, plus its history: the sessions and agents that wrote its lines, and the decisions and open TODOs that name it. Complements get_file_context (the prompts behind a file's changes) and get_repo_memory (project state). Local map and git notes (offline); with no local map yet, the dashboard's map of the default branch, marked by `source`.",
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          file: { type: 'string', description: 'Repo-relative file path, e.g. "src/auth.ts"' },
+          symbol: { type: 'string', description: 'Narrow to one symbol in that file, e.g. "login"' },
+          include_history: { type: 'boolean', description: 'Include who wrote it and the decisions/TODOs that name it (default true)' },
+          repo_path: { type: 'string', description: "Path to the git repository (defaults to the server's working directory)" },
+        },
+        required: ['file'],
+      },
+    },
+    {
       name: 'search_history',
       description: "Search THIS REPO's recorded history in your own words and get the most relevant records first: session summaries, commit records, decisions, open TODOs, and the prompts behind commits. Use it to answer \"why was this done\", \"has anyone tried X\", or \"what is left open about Y\" before reading code or git log. Ranked by word relevance (BM25); name the feature, symptom, or file you care about. Reads local git notes — no network, works offline, no account needed.",
       inputSchema: {
@@ -380,14 +420,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'add_todo',
-      description: "Leave an open TODO in THIS REPO's memory for work you are NOT doing now — a follow-up, a known gap, something to verify later — so the next agent or person sees it in get_repo_memory, search_history and `origin todo list`. Written to the repo's git notes (travels with the repo), and listed on the live task queue (list_tasks) right away when Origin is reachable. An identical open TODO is returned instead of duplicated. Not for tracking your own in-progress steps.",
+      description: "Leave an open TODO in THIS REPO's memory for work you are NOT doing now — a follow-up, a known gap, something to verify later — so the next agent or person sees it in get_repo_memory, search_history and `origin todo list`. It becomes a task card on the Issues tab, so fill the whole card: a short title, a priority, a type, and a description someone with none of your context can start from. Written to the repo's git notes (travels with the repo), and listed on the live task queue (list_tasks) right away when Origin is reachable. An identical open TODO is returned instead of duplicated. Not for tracking your own in-progress steps.",
       inputSchema: {
         type: 'object' as const,
         properties: {
-          text: { type: 'string', description: 'The TODO, one self-contained sentence (max 500 characters)' },
+          text: { type: 'string', description: 'The title: one short self-contained sentence naming the work (aim for under 90 characters, max 500)' },
+          description: { type: 'string', description: 'The card body, in Markdown, for someone with none of your context. Three short sections: "## Context" (what is wrong or wanted, and why it matters), "## Where" (files, functions, PR or session it concerns), "## Done when" (how to tell it is finished — the check to run or the behaviour to see). 60–4000 characters.' },
+          type: { type: 'string', enum: ['bug', 'feature', 'task', 'chore'], description: 'What kind of work it is (default task)' },
+          priority: { type: 'integer', minimum: 1, maximum: 4, description: 'How urgent it is — the ticket takes it: 1 critical (broken or losing data now), 2 high (a real bug, or it blocks other work), 3 normal, 4 low (nice to have)' },
           repo_path: { type: 'string', description: "Path to the git repository (defaults to the server's working directory)" },
         },
-        required: ['text'],
+        required: ['text', 'priority', 'description'],
       },
     },
     {
@@ -412,6 +455,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           state: { type: 'string', enum: ['ready', 'claimed', 'all'], description: 'ready (default): free to take now; claimed: held by an agent; all: everything not closed' },
           limit: { type: 'number', description: 'Most tasks to return (default 20, max 50)' },
+          max_priority: { type: 'integer', minimum: 1, maximum: 4, description: 'Only tasks this urgent or more: 1 = critical only, 2 = critical and high, 3 = normal and up, 4 = all (default)' },
           repo_path: { type: 'string', description: "Path to the git repository (defaults to the server's working directory)" },
         },
       },
@@ -644,24 +688,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     case 'end_session': {
       try {
-        await endSession({
-          sessionId: args?.sessionId as string,
-          summary: args?.summary as string,
-          tokensUsed: (args?.tokensUsed as number) || 0,
-          toolCalls: (args?.toolCalls as number) || 0,
-          linesAdded: (args?.linesAdded as number) || undefined,
-          linesRemoved: (args?.linesRemoved as number) || undefined,
-          costUsd: (args?.costUsd as number) || undefined,
-          filesChanged: args?.filesChanged as string | undefined,
-          durationMs: (args?.durationMs as number) || undefined,
-          transcript: (args?.transcript as string) || undefined,
-          inputTokens: (args?.inputTokens as number) || undefined,
-          outputTokens: (args?.outputTokens as number) || undefined,
-          cacheReadTokens: (args?.cacheReadTokens as number) || undefined,
-          cacheCreationTokens: (args?.cacheCreationTokens as number) || undefined,
-        });
-        currentSessionId = null;
-        return { content: [{ type: 'text', text: JSON.stringify({ success: true }) }] };
+        const result = await runEndSessionTool(args as Record<string, unknown> | undefined, endSession);
+        if ('success' in result) currentSessionId = null;
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
       } catch (err: any) {
         return { content: [{ type: 'text', text: JSON.stringify({ error: err.message }) }] };
       }
@@ -751,6 +780,44 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           commitLimit: args?.commit_limit as number | undefined,
           includeDetail: args?.include_detail as boolean | undefined,
           paths: (args?.paths as string[] | undefined) || [],
+        });
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: JSON.stringify({ error: err.message }) }] };
+      }
+    }
+
+    case 'get_code_map': {
+      try {
+        await ensureDashboardMap((args?.repo_path as string) || process.cwd());
+        const result = getCodeMapTool((args?.repo_path as string) || process.cwd());
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: JSON.stringify({ error: err.message }) }] };
+      }
+    }
+
+    case 'find_symbol': {
+      try {
+        const query = String(args?.query ?? '').trim();
+        if (!query) throw new Error('query is required');
+        await ensureDashboardMap((args?.repo_path as string) || process.cwd());
+        const result = findSymbolTool((args?.repo_path as string) || process.cwd(), query, args?.limit as number | undefined);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: JSON.stringify({ error: err.message }) }] };
+      }
+    }
+
+    case 'get_symbol_context': {
+      try {
+        const file = String(args?.file ?? '').trim();
+        if (!file) throw new Error('file is required');
+        await ensureDashboardMap((args?.repo_path as string) || process.cwd());
+        const result = getSymbolContextTool((args?.repo_path as string) || process.cwd(), {
+          file,
+          symbol: args?.symbol ? String(args.symbol) : undefined,
+          includeHistory: args?.include_history as boolean | undefined,
         });
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
       } catch (err: any) {

@@ -144,6 +144,13 @@ export interface SessionState {
   // synthesized transcript when no real JSONL is available.
   promptResponses?: string[];
   repoPath: string;           // Git repo root path OR working directory
+  /**
+   * OR-70 R8: set when the session runs in a Mercurial repository or a
+   * Subversion working copy instead of Git — then `repoPath` is that root
+   * (vcs-root.ts) and the Git-only steps (diff, branch, HEAD, git hooks) are
+   * skipped exactly as for a directory without any VCS. Unset for Git.
+   */
+  vcs?: 'hg' | 'svn';
   // Last cwd seen on a lifecycle hook (session-start, pre/post-tool-use).
   // Differs from repoPath when the harness moves the session into a linked
   // git worktree AFTER session-start: the state file stays registered under
@@ -192,6 +199,9 @@ export interface SessionState {
   // history card (file-card.ts), whether or not one was produced. Capped by
   // FILE_CARDS_CHECKED_PER_SESSION.
   fileCardsChecked?: string[];
+  // Names this session was already answered from the code map (codemap/hint.ts).
+  // Capped by CODE_MAP_HINTS_PER_SESSION.
+  codeMapHintNames?: string[];
   headShaAtStart: string | null; // HEAD commit SHA when session started (null if no git)
   // Shadow commit (created by createShadowCommit at session start) that
   // snapshots the FULL working tree — tracked mods + untracked — as it was
@@ -279,6 +289,8 @@ export interface SessionState {
   // working even when its transcript sits untouched (Cursor writes its
   // transcript only when a generation ends). Hook-written only.
   lastTurnClosedAt?: number;
+  /** The "review it by prompt" terminal line was printed for this session's first editing turn (session-link-line.ts). */
+  sessionLinkShown?: boolean;
   // First tool call after the last Stop, when no prompt opened a turn: Claude
   // Code runs a turn on a background job's completion notice without firing
   // UserPromptSubmit, so currentTurnStartedAt stays put while the agent works.
@@ -424,6 +436,13 @@ export interface SessionState {
   //                commit whose post-commit never ran, when its trailer names
   //                this session and its `turn N` (hook-missed-trailer-commits.ts).
   commitTurns?: Array<{ sha: string; turnId: string; at: string; via: 'post-commit' | 'transcript' | 'trailer' }>;
+  /**
+   * OR-70: the turn that made each Mercurial changeset (the hg `commit` hook)
+   * and Subversion revision (the `svn commit` tool call), for their line
+   * claims only. Kept apart from `commitTurns`, whose readers all take a sha
+   * for a Git commit (heartbeat attestations, rewrites, squash folding).
+   */
+  vcsCommitTurns?: Array<{ vcs: 'hg' | 'svn'; id: string; turnId: string; at: string; via: 'post-commit' }>;
   /**
    * What each turn committed before a squash ACROSS turns — or an amend by
    * another turn (recordAmendByAnotherTurn) — folded it away: `commitTurns`
@@ -1912,7 +1931,7 @@ function keepCommitsRecordedSinceRead(state: SessionState, statePath: string): n
     const kept = keepCommitRecordsSavedMeanwhile(state, onDisk);
     if (kept) {
       debugLog('session-state', 'kept commit records another hook saved since this state was read', {
-        sessionId: state.sessionId, shas: kept.shas.map((sha) => sha.slice(0, 8)), turns: kept.turns, pairs: kept.pairs,
+        sessionId: state.sessionId, shas: kept.shas.map((sha) => sha.slice(0, 8)), turns: kept.turns, pairs: kept.pairs, vcsTurns: kept.vcsTurns,
       });
     }
     keepCommitClaimSavedMeanwhile(state, onDisk);
@@ -2661,12 +2680,13 @@ function foldCommitRecordsToSurvivors(
  * nothing either process recorded and resurrects nothing either one folded.
  * The in-memory copy's own entries win; the disk copy only adds.
  *
- * Returns what was added, or null when nothing was. Does not save.
+ * Returns what was added (`vcsTurns`: hg/svn attestations, OR-70), or null
+ * when nothing was. Does not save.
  */
 export function keepCommitRecordsSavedMeanwhile(
-  state: Pick<SessionState, 'sessionId' | 'sessionCommitShas' | 'commitTurns' | 'rewrittenCommits' | 'preSquashCommitTurns' | 'foldedCommitTurns' | 'replayedCommits' | 'crossRepoCommits'>,
-  onDisk: Partial<Pick<SessionState, 'sessionId' | 'sessionCommitShas' | 'commitTurns' | 'rewrittenCommits' | 'preSquashCommitTurns' | 'foldedCommitTurns' | 'replayedCommits' | 'crossRepoCommits'>> | null | undefined,
-): { shas: string[]; turns: number; pairs: number } | null {
+  state: Pick<SessionState, 'sessionId' | 'sessionCommitShas' | 'commitTurns' | 'rewrittenCommits' | 'preSquashCommitTurns' | 'foldedCommitTurns' | 'replayedCommits' | 'crossRepoCommits' | 'vcsCommitTurns'>,
+  onDisk: Partial<Pick<SessionState, 'sessionId' | 'sessionCommitShas' | 'commitTurns' | 'rewrittenCommits' | 'preSquashCommitTurns' | 'foldedCommitTurns' | 'replayedCommits' | 'crossRepoCommits' | 'vcsCommitTurns'>> | null | undefined,
+): { shas: string[]; turns: number; pairs: number; vcsTurns: number } | null {
   if (!onDisk || !state?.sessionId || onDisk.sessionId !== state.sessionId) return null;
   const same = (a: string, b: string) => {
     const x = a.toLowerCase(); const y = b.toLowerCase();
@@ -2711,13 +2731,22 @@ export function keepCommitRecordsSavedMeanwhile(
   const addCross = (Array.isArray(onDisk.crossRepoCommits) ? onDisk.crossRepoCommits : []).filter((c) =>
     c?.sha && c.repoPath && !ownCross.some((own) => own?.sha && same(own.sha, c.sha)));
   if (addCross.length > 0) state.crossRepoCommits = [...ownCross, ...addCross].slice(-200);
-  if (addPairs.length === 0 && addShas.length === 0 && addTurns.length === 0) return null;
+  // OR-70: an hg/svn revision's turn is observed once, by its hook; a stale
+  // save must not drop it. Exact ids: a svn revision is a short decimal.
+  const ownVcs = Array.isArray(state.vcsCommitTurns) ? state.vcsCommitTurns : [];
+  const addVcs = (Array.isArray(onDisk.vcsCommitTurns) ? onDisk.vcsCommitTurns : []).filter((c) =>
+    c?.id && c.turnId && (c.vcs === 'hg' || c.vcs === 'svn') && !ownVcs.some((own) => own?.vcs === c.vcs && own.id === c.id));
+  if (addVcs.length > 0) state.vcsCommitTurns = [...ownVcs, ...addVcs].slice(-200);
+  if (addPairs.length === 0 && addShas.length === 0 && addTurns.length === 0) {
+    // Nothing Git-side to fold; an hg/svn attestation alone is still reported.
+    return addVcs.length > 0 ? { shas: [], turns: 0, pairs: 0, vcsTurns: addVcs.length } : null;
+  }
   const pairs = [...ownPairs, ...addPairs];
   if (addPairs.length > 0) state.rewrittenCommits = pairs;
   if (addShas.length > 0) state.sessionCommitShas = [...ownShas, ...addShas];
   if (addTurns.length > 0) state.commitTurns = [...ownTurns, ...addTurns];
   foldCommitRecordsToSurvivors(state, pairs);
-  return { shas: addShas, turns: addTurns.length, pairs: addPairs.length };
+  return { shas: addShas, turns: addTurns.length, pairs: addPairs.length, vcsTurns: addVcs.length };
 }
 
 /**

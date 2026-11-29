@@ -25,7 +25,15 @@ const GET_DEADLINE_MS = 10_000;
 
 export interface GitCredential { host: string; username: string; password: string }
 
-export interface HostingTarget { host: string; root: string }
+export interface HostingTarget {
+  host: string;
+  root: string;
+  /**
+   * Every name that serves Origin repos: the server's host and, when the
+   * server names one, its public git address (`cloneHost`). Absent: `host` only.
+   */
+  hosts?: string[];
+}
 
 export interface GitCredentialIo {
   stdin: string;
@@ -72,11 +80,24 @@ function hint(msg: string): void {
   try { process.stderr.write(`${msg}\n`); } catch { /* never fail */ }
 }
 
-/** The hosting host and root from a status reply; an older server without `root` means `origin`. */
+/**
+ * The hosting host, root and every name for the server from a status reply;
+ * an older server without `root` means `origin`, one without `cloneHost` has
+ * no public git address. An invalid `cloneHost` is left out.
+ */
 function targetFromStatus(status: any): HostingTarget | null {
   if (!status?.enabled || typeof status.host !== 'string' || !status.host) return null;
   const root = status.root == null ? DEFAULT_ROOT : status.root;
-  return validRoot(root) ? { host: status.host, root } : null;
+  if (!validRoot(root)) return null;
+  const hosts = [status.host.toLowerCase()];
+  const pub = typeof status.cloneHost === 'string' ? status.cloneHost.toLowerCase() : '';
+  if (pub && HOST_RE.test(pub) && !hosts.includes(pub)) hosts.push(pub);
+  return { host: status.host, root, hosts };
+}
+
+/** The names a target answers for, lower-cased. */
+function targetHosts(t: HostingTarget): string[] {
+  return (t.hosts?.length ? t.hosts : [t.host]).map((h) => h.toLowerCase());
 }
 
 // Per process, memory only.
@@ -149,11 +170,17 @@ export async function gitCredentialCommand(action: string, io?: GitCredentialIo)
     // Without a path (an install that predates useHttpPath) nothing is answered.
     if (!req.path) return;
 
+    // The names of one server (its host and public git address), once known:
+    // the credential names the server's own host, which answers for all of them.
+    let sameServer: string[] = [];
     const answer = (async (): Promise<GitCredential | null> => {
       let root = DEFAULT_ROOT;
       if (fetchHosting) {
         const known = await fetchHosting();
-        if (!known || !HOST_RE.test(known.host) || known.host.toLowerCase() !== want) return null;
+        if (!known || !HOST_RE.test(known.host)) return null;
+        const hosts = targetHosts(known);
+        if (!hosts.includes(want)) return null;
+        sameServer = hosts;
         root = known.root;
       }
       if (!pathUnderRoot(req.path, root)) return null;
@@ -161,7 +188,9 @@ export async function gitCredentialCommand(action: string, io?: GitCredentialIo)
     })();
     answer.catch(() => { /* a late failure after the deadline is not an answer */ });
     const cred = await Promise.race([answer, deadline]);
-    if (!cred || cred.host.toLowerCase() !== want) return;
+    if (!cred) return;
+    const credHost = cred.host.toLowerCase();
+    if (credHost !== want && !(sameServer.includes(want) && sameServer.includes(credHost))) return;
     const secret = (cred as unknown as Record<string, string>)['pass' + 'word'];
     if (UNSAFE.test(cred.username) || UNSAFE.test(secret)) {
       hint('Origin returned an invalid git credential.');
@@ -266,13 +295,15 @@ export async function setupGitCredentialHelper(): Promise<void> {
       console.log(chalk.dim('  Git sign-in skipped: the hosting host or root looks invalid.'));
       return;
     }
+    const hosts = targetHosts(target);
     try {
-      installGitCredentialHelper(target.host, target.root);
+      for (const h of hosts) installGitCredentialHelper(h, target.root);
     } catch {
       console.log(chalk.dim('  Git sign-in setup failed. Re-run `origin login` to try again.'));
       return;
     }
-    console.log(chalk.gray(`  Git sign-in for https://${target.host}/${target.root}/ set up (global git config, Origin repos only).`));
+    const scopes = hosts.map((h) => `https://${h}/${target.root}/`).join(' and ');
+    console.log(chalk.gray(`  Git sign-in for ${scopes} set up (global git config, Origin repos only).`));
   } catch {
     /* hosting is optional: never fail login or enable over it */
   }

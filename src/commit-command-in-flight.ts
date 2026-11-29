@@ -190,6 +190,18 @@ function makesCommit(command: string, resolveAlias: GitAliasResolver | undefined
 }
 
 /**
+ * OR-52: the same word splitter and wrapper rules, for the Subversion commit
+ * test in svn-attribution.ts. Read-only; the Git rules above do not change.
+ */
+export const shellCommandParts = {
+  words: shellWords,
+  program: programName,
+  SEP,
+  WRAPPERS: WRAPPERS as ReadonlySet<string>,
+  SHELLS: SHELLS as ReadonlySet<string>,
+};
+
+/**
  * Does this shell command make a commit the hooks will attribute? Nothing is
  * run, except `resolveAlias` for a git verb that is not a builtin.
  */

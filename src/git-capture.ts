@@ -1583,6 +1583,19 @@ export function isUnsafeGitShowPath(relPath: string): boolean {
 }
 
 /**
+ * Is `out` what `git show <rev>:<path>` prints for a DIRECTORY?
+ *
+ * The command succeeds on a tree and prints `tree <rev>:<path>`, a blank line
+ * and the entry names, which a caller asking for a file's content would take
+ * for the file. Session 9ead5013 turn 3: the journal saw the folder
+ * `docker/actions/bootstrap` vanish, its before-state came back as that
+ * listing, and the turn was recorded deleting a 5-line file made of it.
+ */
+export function isGitShowTreeListing(out: string, rev: string, relPath: string): boolean {
+  return out.startsWith(`tree ${rev}:${relPath}\n\n`);
+}
+
+/**
  * Read a repo-relative file's content as of a commit/tree sha (shadow commits
  * included — they're ordinary objects kept reachable by a ref).
  *
@@ -1597,9 +1610,10 @@ export function isUnsafeGitShowPath(relPath: string): boolean {
 export function readFileAtRev(repoPath: string, sha: string, relPath: string, opts: { timeoutMs?: number } = {}): string | null {
   if (!sha || !HEX.test(sha) || isUnsafeGitShowPath(relPath)) return null;
   try {
-    return git(['show', `${sha}:${relPath}`], {
+    const out = git(['show', `${sha}:${relPath}`], {
       cwd: repoPath, timeoutMs: opts.timeoutMs ?? 10_000, maxBuffer: 10 * 1024 * 1024,
     });
+    return isGitShowTreeListing(out, sha, relPath) ? null : out;
   } catch {
     return null;
   }

@@ -73,6 +73,37 @@ export interface AttributionRecordSource {
    * makes the record line-level; a sha without one is `not_evaluated`.
    */
   lineClaims?: LineClaimDecisions;
+  /**
+   * OR-108 (D2): human prompts of the whole session so far, including those
+   * before a resume. Used for `session.prompt_count` only when the commit has
+   * no attested iteration (hg, svn, an unattested git commit); otherwise the
+   * count is `iteration index + 1`, which never changes for the commit.
+   */
+  promptCount?: number;
+  /**
+   * OR-108 (D2): full lowercase revision id → line counts of THAT revision's
+   * own diff (first parent; empty tree for a root). Never the session's sum.
+   */
+  diffStatsBySha?: Record<string, RevisionDiffStats>;
+}
+
+/** Line counts of one revision's own diff. */
+export interface RevisionDiffStats { added: number; removed: number }
+
+function isCount(n: unknown): n is number {
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+}
+
+/**
+ * Human prompts of the session so far (`promptIndexBase + prompts.length`),
+ * or undefined when the state does not say.
+ */
+export function sessionPromptCount(state: { prompts?: unknown; promptIndexBase?: unknown } | null | undefined): number | undefined {
+  if (!state || !Array.isArray(state.prompts)) return undefined;
+  const base = state.promptIndexBase === undefined ? 0 : state.promptIndexBase;
+  if (!isCount(base)) return undefined;
+  const n = base + state.prompts.length;
+  return isCount(n) ? n : undefined;
 }
 
 /**
@@ -167,11 +198,21 @@ function costAmount(costUsd: number | undefined): string | undefined {
 export function buildAttributionRecordForCommit(
   sha: string,
   source: AttributionRecordSource,
-  opts: { recordedAt: Date; producerVersion: string },
+  opts: { recordedAt: Date; producerVersion: string; vcs?: 'git' | 'hg' | 'svn' },
 ): AttributionRecordBuild {
   try {
+    // OR-51: a Mercurial changeset gets the same record with `revision.vcs`
+    // 'hg' and its 40-hex node; OR-52: a Subversion revision gets 'svn' and its
+    // decimal revision number (no leading zeros, from 1). OR-70 (G6): hg and
+    // svn records take proven line claims too, but never an iteration — they
+    // have no `session.iterations` (OR-68 D5), so S5 forbids `iteration_index`.
+    const vcs = opts.vcs ?? 'git';
     const revisionId = (sha || '').toLowerCase();
-    if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(revisionId)) {
+    if (vcs === 'hg') {
+      if (!/^[0-9a-f]{40}$/.test(revisionId)) return { reason: 'revision id is not a full hg node' };
+    } else if (vcs === 'svn') {
+      if (!/^[1-9][0-9]{0,9}$/.test(revisionId)) return { reason: 'revision id is not a svn revision number' };
+    } else if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(revisionId)) {
       return { reason: 'revision id is not a full git sha' };
     }
     const sessionId = (source.sessionId || '').trim();
@@ -201,13 +242,19 @@ export function buildAttributionRecordForCommit(
       }
     }
 
-    const index = source.iterationIndexBySha?.[revisionId];
+    const index = vcs === 'git' ? source.iterationIndexBySha?.[revisionId] : undefined;
     if (typeof index === 'number' && Number.isInteger(index) && index >= 0) {
       const iteration: Record<string, any> = { index };
       const promptHash = source.promptHashByIndex?.[index];
       if (isPromptHash(promptHash)) iteration.prompt_hash = promptHash;
       if (sessionRef) iteration.reference_uri = `${sessionRef}?prompt=${index}`;
       session.iterations = [iteration];
+      // OR-108 (D2): the prompts up to the one that made this commit — a
+      // value that never changes for the commit, so a later write of the
+      // same note does not churn its fingerprint (S6: index < prompt_count).
+      session.prompt_count = index + 1;
+    } else if (isCount(source.promptCount) && source.promptCount > 0) {
+      session.prompt_count = source.promptCount;
     }
 
     const amount = costAmount(source.costUsd);
@@ -218,9 +265,17 @@ export function buildAttributionRecordForCommit(
     if (modelId) contribution.model = { id: modelId };
     contribution.session = session;
 
+    const revision: Record<string, any> = { vcs, id: revisionId };
+    const stats = source.diffStatsBySha && Object.hasOwn(source.diffStatsBySha, revisionId)
+      ? source.diffStatsBySha[revisionId]
+      : undefined;
+    if (stats && isCount(stats.added) && isCount(stats.removed)) {
+      revision.diff_stats = { lines_added: stats.added, lines_removed: stats.removed };
+    }
+
     const record = {
       schema_version: ATTRIBUTION_RECORD_SCHEMA_VERSION,
-      revision: { vcs: 'git', id: revisionId },
+      revision,
       attribution_level: 'commit',
       recorded_at: recordedAt,
       producer: { name: ATTRIBUTION_RECORD_PRODUCER, version: opts.producerVersion },
@@ -232,7 +287,7 @@ export function buildAttributionRecordForCommit(
     // written instead — never a partially trusted projection.
     const iterationIndex = Array.isArray(session.iterations) ? session.iterations[0].index : undefined;
     const decision = lineClaimDecisionFor(source.lineClaims, revisionId);
-    const files = decision.status === 'proven' ? publishableLineFiles(decision.files, iterationIndex) : null;
+    const files = decision?.status === 'proven' ? publishableLineFiles(decision.files, iterationIndex) : null;
     if (files && files.length > 0) {
       const lineRecord = { ...record, attribution_level: 'line', contributions: [{ ...contribution, files }] };
       if (validateFull(lineRecord).ok) return { record: lineRecord };
@@ -457,6 +512,46 @@ export function noteIsLineUpgradeCandidate(existingNote: string | null, sha: str
 }
 
 /**
+ * OR-108 (D2): a commit's `session.prompt_count` is the value of its FIRST
+ * write. A later write of the same session (Stop, SessionEnd) for a commit
+ * with no attested iteration would otherwise carry the session's grown count,
+ * and change the record's fingerprint for nothing. For each contribution of
+ * the new payload whose session the stored valid record of `sha` already
+ * counted, the stored count is kept — when the result still validates (S6);
+ * otherwise the new payload is written unchanged. Never throws.
+ */
+export function preserveRecordedPromptCount(existingNote: string | null, newPayload: string, sha: string): string {
+  try {
+    const target = (sha || '').toLowerCase();
+    const stored = validRecordFor(parseNoteObject(existingNote), target);
+    if (!stored) return newPayload;
+    const next = parseNoteObject(newPayload);
+    const record = next?.[ATTRIBUTION_RECORD_NOTE_KEY];
+    if (!next || !record || typeof record !== 'object' || record.revision?.id !== target) return newPayload;
+    if (!Array.isArray(record.contributions)) return newPayload;
+    const countBySession = new Map<string, number>();
+    for (const c of stored.contributions) {
+      const id = sessionIdOf(c);
+      if (id && isCount(c.session?.prompt_count) && !countBySession.has(id)) countBySession.set(id, c.session.prompt_count);
+    }
+    let changed = false;
+    const contributions = record.contributions.map((c: Record<string, any>) => {
+      const id = sessionIdOf(c);
+      const kept = id ? countBySession.get(id) : undefined;
+      if (kept === undefined || !c.session || c.session.prompt_count === kept) return c;
+      changed = true;
+      return { ...c, session: { ...c.session, prompt_count: kept } };
+    });
+    if (!changed) return newPayload;
+    const candidate = { ...record, contributions };
+    if (!validateFull(candidate).ok) return newPayload;
+    return JSON.stringify({ ...next, [ATTRIBUTION_RECORD_NOTE_KEY]: candidate }, null, 2);
+  } catch {
+    return newPayload;
+  }
+}
+
+/**
  * A record for a commit Origin did NOT capture, attributed after the fact by
  * `origin backfill` from evidence outside a session (a transcript that shows
  * the agent making the commit, a co-author trailer naming it). `inferred`
@@ -583,6 +678,7 @@ export function attributionSourceFromState(
     costUsd: opts.costUsd,
     iterationIndexBySha,
     promptHashByIndex: promptHashesForIterations(state, Object.values(iterationIndexBySha)),
+    promptCount: sessionPromptCount(state),
     ...(opts.lineClaims && Object.keys(opts.lineClaims).length > 0 && { lineClaims: opts.lineClaims }),
   };
 }

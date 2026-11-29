@@ -75,7 +75,7 @@ describe('runnerSetupCommand', () => {
   });
 
   it('installs for the repos it could clone, but still exits 1 for the ones it could not', async () => {
-    const git = vi.fn((args: string[]) => ({ status: args[2].includes('secret') ? 128 : 0, stderr: 'fatal: denied' }));
+    const git = vi.fn((args: string[]) => ({ status: args.some((x) => x.includes('secret')) ? 128 : 0, stderr: 'fatal: denied' }));
     const { deps, codes, installed } = fakeDeps({ git });
     await runnerSetupCommand({ clone: ['https://github.com/acme/api.git', 'https://github.com/acme/secret.git'] }, deps);
     expect(installed[0].args).toContain(path.join('/home/me/origin-runner', 'acme', 'api'));

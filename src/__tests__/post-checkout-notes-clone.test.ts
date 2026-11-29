@@ -128,8 +128,6 @@ exit 0
     );
     fs.chmodSync(path.join(root, 'fake-origin'), '755');
 
-    execFileSync('git', ['config', '--global', 'core.hooksPath', hooksDir], { env: gitEnv });
-
     // An author publishes code + a note, as the real hooks do.
     bare = path.join(root, 'bare.git');
     execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare], { env: gitEnv });
@@ -153,21 +151,11 @@ exit 0
     git(author, 'notes', '--ref=origin', 'add', '-m', '{"model":"opus","prompt":"write f()"}', 'HEAD');
     git(author, 'push', '-q', 'origin', 'refs/notes/origin:refs/notes/origin');
 
-    // core.hooksPath is GLOBAL, so the hook fired for the author repo's own
-    // checkouts above. Reset the trace so each test only sees what it caused —
-    // otherwise the counts below silently measure the fixture, not the clone.
-    //
-    // Clearing SYNCHRONOUSLY isn't enough: the hook backgrounds its work (`&`,
-    // so a slow network never holds up a clone), so the fixture's invocations
-    // can land in the log AFTER the truncate. The counts below then see the
-    // fixture's checkouts plus the clone — on macOS this reliably produced 3
-    // invocations where the test asserts 1, and reported it as "hook never
-    // invoked origin" because the assertion is an equality. Linux CI happened
-    // to win the race, so it only ever failed locally.
-    //
-    // Wait for the log to stop growing before clearing, so the reset is
-    // deterministic instead of timing-dependent.
-    quiesceThenClearTrace();
+    // Turn the hook on LAST: core.hooksPath is global, so set any earlier it
+    // fires (in the background) for the author's own checkouts, and those runs
+    // can land in the trace in the middle of a test. Set here, before any clone,
+    // it still fires on every `git clone` below.
+    execFileSync('git', ['config', '--global', 'core.hooksPath', hooksDir], { env: gitEnv });
   });
 
   afterEach(() => {
@@ -206,25 +194,15 @@ exit 0
   }
 
   /**
-   * Wait until no new hook invocations have appeared for a quiet period, then
-   * truncate the trace. Used to fence off fixture setup from the assertions —
-   * see the note in beforeEach.
+   * Wait for a hook run (a clone's or a checkout's — the hook backgrounds its
+   * work) to show up (30s is only a ceiling for a loaded machine; it usually
+   * returns in milliseconds), let any stray run land, then check there was
+   * exactly one — so an extra run reads as "2 calls", not as "hook never invoked".
    */
-  function quiesceThenClearTrace(): void {
-    let last = -1;
-    let stableSince = Date.now();
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline) {
-      const n = invocations().length;
-      if (n !== last) {
-        last = n;
-        stableSince = Date.now();
-      } else if (Date.now() - stableSince >= 400) {
-        break; // quiet long enough — nothing else is in flight
-      }
-      sleepSync(50);
-    }
-    fs.writeFileSync(traceLog, '');
+  function expectOneHookRun(): void {
+    expect(waitFor(() => invocations().length >= 1, 30_000), 'hook never invoked origin').toBe(true);
+    settle();
+    expect(invocations()).toHaveLength(1);
   }
 
   /** Nothing should fire — give any stray background job a chance to prove us wrong. */
@@ -236,7 +214,7 @@ exit 0
     const fresh = cloneFresh('fresh');
 
     // The hook ran, and told us it was a clone (null-ref previous HEAD).
-    expect(waitFor(() => invocations().length === 1), 'hook never invoked origin').toBe(true);
+    expectOneHookRun();
     expect(invocations()[0]).toMatch(/^hooks git-post-checkout 0{40} [0-9a-f]{40} 1$/);
 
     // And the payoff: attribution readable with plain git, nothing else run.
@@ -245,28 +223,27 @@ exit 0
       catch { return false; }
     }), 'notes never arrived after clone').toBe(true);
     expect(git(fresh, 'log', '-1', '--show-notes=origin', '--format=%N')).toContain('opus');
-  }, 30_000);
+  }, 60_000);
 
   it('passes a REAL previous HEAD on a branch switch, so the CLI can tell it from a clone', () => {
     const fresh = cloneFresh('fresh');
-    waitFor(() => invocations().length === 1); // let the clone's own run finish
-    fs.writeFileSync(traceLog, '');            // then reset
+    expectOneHookRun();            // let the clone's own run finish
+    fs.writeFileSync(traceLog, ''); // then reset
 
     git(fresh, 'checkout', '-q', 'feature');
-    settle();
 
     // The hook DOES fire here — the same command also drives stash attribution
     // preservation, which needs ordinary checkouts. What distinguishes a clone
     // is the null-ref previous HEAD, NOT the flag (both pass flag=1). If the CLI
     // keyed on the flag it would run a network fetch on every checkout.
-    expect(invocations().length).toBe(1);
+    expectOneHookRun();
     expect(invocations()[0]).toMatch(/^hooks git-post-checkout [0-9a-f]{40} [0-9a-f]{40} 1$/);
     expect(invocations()[0]).not.toMatch(/ 0{40} /); // not a clone
-  }, 30_000);
+  }, 60_000);
 
   it('does NOT fire on a file checkout', () => {
     const fresh = cloneFresh('fresh');
-    waitFor(() => invocations().length === 1);
+    expectOneHookRun();
     fs.writeFileSync(traceLog, '');
 
     fs.appendFileSync(path.join(fresh, 'app.py'), 'junk\n');
@@ -275,7 +252,7 @@ exit 0
 
     // flag=0 — bailed in shell, before any node startup.
     expect(invocations()).toEqual([]);
-  }, 30_000);
+  }, 60_000);
 
   it('never breaks the clone when origin is missing or broken', () => {
     // Point the hook at a binary that does not exist, and one that fails.

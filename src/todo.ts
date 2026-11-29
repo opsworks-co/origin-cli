@@ -286,7 +286,7 @@ export function addTodosFromSession(
   return added;
 }
 
-export function addManualTodo(text: string, repoPath?: string): TodoItem {
+export function addManualTodo(text: string, repoPath?: string, card?: { description?: string; type?: string }): TodoItem {
   const store = loadTodos();
   const sessionId = 'manual';
   const item: TodoItem = {
@@ -312,6 +312,8 @@ export function addManualTodo(text: string, repoPath?: string): TodoItem {
       at: item.createdAt,
       sessionId,
       branch: null,
+      ...(card?.description ? { description: card.description } : {}),
+      ...(card?.type ? { type: card.type } : {}),
     }]);
   } catch { /* best-effort — never fail an add on a note write */ }
   return item;
@@ -487,12 +489,31 @@ export function getAllTodos(repoPath?: string): TodoItem[] {
  * Drop a TODO from the local store. A memory-sourced one has nothing to drop
  * there — the notes keep it — so it is closed instead, which is the only way
  * to make it stop appearing.
+ *
+ * A typed TODO is in BOTH places: `addManualTodo` writes it to the store and to
+ * the note. Dropping only the store copy left the note's copy to come back on
+ * the next read, after the command had said "Removed". So when the note still
+ * holds it open, it is closed there as well.
  */
 export function removeTodo(idPrefix: string, repoPath?: string): { item: TodoItem; mode: 'removed' | 'closed' } | null {
   const store = loadTodos();
   const idx = store.items.findIndex(i => i.id.startsWith(idPrefix));
   if (idx >= 0) {
-    const [item] = store.items.splice(idx, 1);
+    const item = store.items[idx];
+    const key = todoClosureKey(item.text);
+    const inNote = !!repoPath && item.status === 'open'
+      && readMemoryTodos(repoPath).some(t => todoClosureKey(t.text) === key);
+    if (inNote) {
+      // Keep the store copy, marked done: it is what stops the note's copy
+      // being listed where the closure cannot be written.
+      const now = new Date().toISOString();
+      item.status = 'done';
+      item.doneAt = now;
+      saveTodos(store);
+      closeInMemoryNotes(repoPath!, item, now, 'removed by hand');
+      return { item, mode: 'closed' };
+    }
+    store.items.splice(idx, 1);
     saveTodos(store);
     return { item, mode: 'removed' };
   }

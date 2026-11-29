@@ -20,6 +20,7 @@
 
 import * as fs from 'fs';
 import { cleanPrompt } from './transcript.js';
+import { isActionableTodo } from './todo-quality.js';
 
 // Case-insensitive marker name, optional surrounding whitespace, optional
 // leading bullet/quote prefix (the caller strips that clutter first).
@@ -120,6 +121,12 @@ export function parseOriginMarkers(text: string | null | undefined): OriginMarke
     // Drop unfilled template placeholders — don't persist "<one sentence…>"
     // into git notes where a later agent would pull it as prior context.
     if (isPlaceholderMarker(content)) continue;
+    // An [Origin: Open] item becomes an "agent TODO" issue someone opens with
+    // none of this conversation's context, so a deictic or non-self-contained
+    // one ("fix that - it should give agents to choose from") is noise. Gate
+    // only the `open` bucket — intent/decision/verify are prose for the PR
+    // surface, parsed identically on the server, and must stay regex-compatible.
+    if (kind === 'open' && !isActionableTodo(content)) continue;
     const key = `${kind}::${content.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);

@@ -150,7 +150,85 @@ export async function runSuperviseAction(recordFile: string): Promise<void> {
   const code = await superviseRun(recordFile, { onEnded: runEndedAction });
   const published = code === 0 ? await publishRun(recordFile) : null;
   await reportRunEnd(recordFile, code, published);
+  if (code === 0) await autoRestartRun(recordFile);
   process.exitCode = code;
+}
+
+/** How often, and how many times, to ask whether to start again while the run's outcome isn't in. */
+export const AUTO_RESTART_POLL_MS = 5_000;
+export const AUTO_RESTART_TRIES = 12;
+
+export interface AutoRestartDeps {
+  ask: (repoId: string, shortId: string, runId: string) => Promise<{ restart: boolean; pending?: boolean; reason: string; agent?: string; branch?: string | null }>;
+  start: (args: string[], cwd: string) => { status: number | null; output: string };
+  sleep: (ms: number) => Promise<void>;
+}
+
+/** The `origin issue start` arguments that pick a stopped run up again. Pure. */
+export function restartArgs(rec: { shortId: string; agent: string; repoId: string; branch?: string | null; publish?: boolean; timeoutMin?: number }): string[] {
+  return [
+    'issue', 'start', rec.shortId, '--agent', rec.agent, '--background', '--force', '--no-preflight', '--repo-id', rec.repoId,
+    ...(rec.branch ? ['--branch', rec.branch] : []),
+    ...(rec.publish === false ? ['--no-publish'] : []),
+    ...(typeof rec.timeoutMin === 'number' ? ['--timeout', String(rec.timeoutMin)] : []),
+  ];
+}
+
+/**
+ * Auto-answer: a run that stopped on a question Origin answered with the
+ * agent's own guess starts again here, resuming the session with the answer
+ * (apps/api services/issue-auto-restart.ts decides). Asks until the run's
+ * outcome is in. Writes what it did to the run's log. Best effort.
+ */
+export async function autoRestartRun(recordFile: string, deps?: AutoRestartDeps): Promise<boolean> {
+  let rec: { shortId?: string; agent?: string; repoId?: string | null; serverRunId?: string | null; worktree?: string; log?: string; branch?: string | null; publish?: boolean; timeoutMin?: number };
+  try { rec = JSON.parse(fs.readFileSync(recordFile, 'utf-8')); } catch { return false; }
+  if (!rec.shortId || !rec.agent || !rec.repoId || !rec.serverRunId || !rec.worktree) return false;
+  const note = (line: string) => { if (rec.log) { try { fs.appendFileSync(rec.log, `[origin] ${line}\n`); } catch { /* log gone */ } } };
+  const d = deps ?? await defaultAutoRestartDeps();
+  try {
+    for (let i = 0; i < AUTO_RESTART_TRIES; i++) {
+      const r = await d.ask(rec.repoId, rec.shortId, rec.serverRunId);
+      if (r.pending) { await d.sleep(AUTO_RESTART_POLL_MS); continue; }
+      if (!r.restart) return false;
+      note(`Auto-answer took the agent's guess — starting ${rec.shortId} again.`);
+      const started = d.start(restartArgs({ shortId: rec.shortId, agent: rec.agent, repoId: rec.repoId, branch: rec.branch, publish: rec.publish, timeoutMin: rec.timeoutMin }), rec.worktree);
+      if (started.status !== 0) note(`Could not start ${rec.shortId} again: ${logTail(started.output, 5) || `exit ${started.status}`}`);
+      return started.status === 0;
+    }
+  } catch { /* offline: a person presses Start */ }
+  return false;
+}
+
+async function defaultAutoRestartDeps(): Promise<AutoRestartDeps> {
+  const { api } = await import('./api.js');
+  const { HEADLESS_RUN_ENV } = await import('./agent-env.js');
+  return {
+    ask: (repoId, shortId, runId) => api.issueRunAutoRestart(repoId, shortId, runId),
+    start: (args, cwd) => {
+      const env = { ...process.env };
+      delete env[HEADLESS_RUN_ENV];
+      const r = spawnSync(process.execPath, [process.argv[1], ...args], { cwd, env, encoding: 'utf-8', timeout: 180_000, windowsHide: true });
+      return { status: r.error ? null : r.status, output: `${r.stdout || ''}${r.stderr || ''}${r.error ? r.error.message : ''}` };
+    },
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  };
+}
+
+/**
+ * Origin's push token for a run the server knows (a machine runner's gets
+ * one, any other run gets none and pushes as the person). Never written
+ * down. Best effort: null when offline or refused.
+ */
+async function runPushToken(rec: { repoId?: string | null; serverRunId?: string | null; shortId?: string }): Promise<string | { token: string; username?: string; host?: string } | null> {
+  if (!rec.repoId || !rec.serverRunId || !rec.shortId) return null;
+  try {
+    const { api } = await import('./api.js');
+    const r = await api.issueRunPushToken(rec.repoId, rec.shortId, rec.serverRunId);
+    if (typeof r?.token !== 'string' || !r.token) return null;
+    // The runner bot names its account and host: it signs in as that account, on that host only.
+    return typeof r.username === 'string' && r.username ? { token: r.token, username: r.username, host: typeof r.host === 'string' ? r.host : undefined } : r.token;
+  } catch { return null; }
 }
 
 /**
@@ -162,10 +240,17 @@ async function publishRun(recordFile: string): Promise<string | null> {
   try {
     const rec = JSON.parse(fs.readFileSync(recordFile, 'utf-8'));
     if (rec.publish === false || !rec.branch || !rec.worktree || !rec.shortId) return null;
-    const { publishIssueBranch, describePublish } = await import('./issue-publish.js');
-    const line = describePublish(publishIssueBranch({
+    const { publishIssueBranch, describePublish, openHostPullRequest } = await import('./issue-publish.js');
+    const pushed = publishIssueBranch({
       cwd: rec.worktree, branch: rec.branch, shortId: rec.shortId, title: rec.title || rec.shortId,
       agent: rec.agent || 'agent', pullRequest: rec.pullRequest ?? null, hostIssue: rec.hostIssue ?? null,
+      pushToken: await runPushToken(rec),
+    });
+    // GitLab / RhodeCode: Origin opens the pull request with the workspace's connection.
+    const { api } = await import('./api.js');
+    const line = describePublish(await openHostPullRequest(rec.repoId, pushed, {
+      draft: (repoId, head) => api.pullRequestDraft(repoId, head),
+      open: (repoId, req) => api.openPullRequest(repoId, req),
     }));
     if (rec.log) { try { fs.appendFileSync(rec.log, `[origin] ${line}\n`); } catch { /* log gone */ } }
     return line;
@@ -191,6 +276,30 @@ async function reportRunEnd(recordFile: string, code: number, published: string 
     if (code !== 0 && rec.log) { try { detail = logTail(fs.readFileSync(rec.log, 'utf-8')); } catch { detail = null; } }
     if (code === 0) detail = published;
     const { api } = await import('./api.js');
-    await api.endIssueRun(rec.repoId, rec.shortId, rec.serverRunId, { status: runEndStatus(code), exitCode: code, detail });
+    const repoId = rec.repoId, shortId = rec.shortId, serverRunId = rec.serverRunId;
+    await sendRunEnd((timeoutMs) => api.endIssueRun(repoId, shortId, serverRunId, { status: runEndStatus(code), exitCode: code, detail }, timeoutMs));
   } catch { /* the run still shows in `origin issue runs` */ }
+}
+
+/** Waits between tries of the run's end report, and how long each try may take. */
+export const RUN_END_RETRY_MS = [2_000, 5_000, 15_000];
+export const RUN_END_TIMEOUT_MS = 20_000;
+
+/**
+ * Send the run's end, again on a timeout or a server error. One try of 5 s
+ * was lost on rct-1 (2026-11-23) and the run read "started" for good: nothing
+ * else ends a run whose supervisor is gone. A 4xx is the server's answer,
+ * not a hiccup, and is not asked again. True when the server took it.
+ */
+export async function sendRunEnd(
+  send: (timeoutMs: number) => Promise<unknown>,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<boolean> {
+  for (let i = 0; ; i++) {
+    try { await send(RUN_END_TIMEOUT_MS); return true; } catch (err: any) {
+      const status = Number(err?.status);
+      if ((status >= 400 && status < 500) || i >= RUN_END_RETRY_MS.length) return false;
+      await sleep(RUN_END_RETRY_MS[i]);
+    }
+  }
 }

@@ -14,6 +14,7 @@ import { readSessionMemoryEntry, readTodoClosures, todoClosureKey, writeSessionM
 import { getOpenTodos } from '../todo.js';
 import { getRepoMemory } from '../mcp/repo-memory.js';
 import { searchHistory } from '../history-search.js';
+import { readManualTodos } from '../memory.js';
 import { addTodoTool, closeTodoTool, recordDecisionTool, resolveCaptureSession } from '../mcp/memory-write.js';
 
 const SID = 'a1b2c3d4-0000-1111-2222-333344445555';
@@ -68,9 +69,34 @@ afterEach(() => {
   }
 });
 
+/** A card body long enough for add_todo to take. */
+const CARD = '## Context\nWhy this is owed.\n## Where\nsrc/queue/retry.ts\n## Done when\nthe timeout test passes.';
+
 describe('add_todo', () => {
+  it('refuses a bare title: a task needs its card filled in', () => {
+    expect((addTodoTool({ text: 'fix the thing', priority: 2, repo_path: repo }) as any).error).toMatch(/description is required/);
+    expect((addTodoTool({ text: 'fix the thing', priority: 2, description: 'too short', repo_path: repo }) as any).error).toMatch(/description is required/);
+    expect((addTodoTool({ text: 'fix the thing', description: CARD, type: 'saga', repo_path: repo }) as any).error).toMatch(/type must be/);
+  });
+
+  it('keeps the card in the repo memory note, where the issue import reads it', () => {
+    const r: any = addTodoTool({ text: 'card travels with the note', priority: 3, description: CARD, type: 'bug', repo_path: repo });
+    expect(r).toMatchObject({ description: CARD, type: 'bug', existing: false });
+    expect(readManualTodos(repo).find((m) => m.id === r.id)).toMatchObject({ description: CARD, type: 'bug' });
+  });
+
+  it('puts the priority at the head of the text, where the issue reads it', () => {
+    const r: any = addTodoTool({ description: CARD, text: 'the retry loop double-sends on a timeout', priority: 2, repo_path: repo });
+    expect(r.error).toBeUndefined();
+    expect(r.text).toBe('P2 the retry loop double-sends on a timeout');
+    // A text the agent already tagged keeps its own tag.
+    const tagged: any = addTodoTool({ description: CARD, text: 'P1 uploads drop the last chunk', priority: 3, repo_path: repo });
+    expect(tagged.text).toBe('P1 uploads drop the last chunk');
+    expect((addTodoTool({ description: CARD, text: 'anything', priority: 7, repo_path: repo }) as any).error).toMatch(/priority must be/);
+  });
+
   it('records a TODO that `origin todo list` and get_repo_memory readers see', () => {
-    const r: any = addTodoTool({ text: '  re-measure the stop hook after the deploy  ', repo_path: repo });
+    const r: any = addTodoTool({ description: CARD, text: '  re-measure the stop hook after the deploy  ', repo_path: repo });
     expect(r.error).toBeUndefined();
     expect(r.existing).toBe(false);
     expect(r.text).toBe('re-measure the stop hook after the deploy');
@@ -81,8 +107,8 @@ describe('add_todo', () => {
   });
 
   it('returns an existing open TODO with the same text instead of adding a duplicate', () => {
-    const first: any = addTodoTool({ text: 'Verify the archive on prod', repo_path: repo });
-    const again: any = addTodoTool({ text: 'verify   the archive on PROD', repo_path: repo });
+    const first: any = addTodoTool({ description: CARD, text: 'Verify the archive on prod', repo_path: repo });
+    const again: any = addTodoTool({ description: CARD, text: 'verify   the archive on PROD', repo_path: repo });
     expect(again.existing).toBe(true);
     expect(again.id).toBe(first.id);
     expect(getOpenTodos(repo).filter((t) => todoClosureKey(t.text) === todoClosureKey(first.text))).toHaveLength(1);
@@ -94,17 +120,17 @@ describe('add_todo', () => {
       endedAt: '2026-09-01T01:00:00.000Z', branch: 'main', summary: 'work', filesChanged: ['a.txt'],
       promptCount: 1, linesAdded: 1, linesRemoved: 0, openTodos: ['the shadow refs are never deleted'],
     });
-    const r: any = addTodoTool({ text: 'The shadow refs are never deleted', repo_path: repo });
+    const r: any = addTodoTool({ description: CARD, text: 'The shadow refs are never deleted', repo_path: repo });
     expect(r.existing).toBe(true);
     expect(r.text).toBe('the shadow refs are never deleted');
   });
 
   it('refuses empty, over-long, and non-repo input with an error, never a throw', () => {
-    expect((addTodoTool({ text: '   ', repo_path: repo }) as any).error).toMatch(/required/);
-    expect((addTodoTool({ text: 'x'.repeat(501), repo_path: repo }) as any).error).toMatch(/500/);
+    expect((addTodoTool({ description: CARD, text: '   ', repo_path: repo }) as any).error).toMatch(/required/);
+    expect((addTodoTool({ description: CARD, text: 'x'.repeat(501), repo_path: repo }) as any).error).toMatch(/500/);
     const plain = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'origin-mcp-write-plain-')));
     try {
-      expect((addTodoTool({ text: 'anything', repo_path: plain }) as any).error).toMatch(/not a git repository/);
+      expect((addTodoTool({ description: CARD, text: 'anything', repo_path: plain }) as any).error).toMatch(/not a git repository/);
     } finally {
       fs.rmSync(plain, { recursive: true, force: true });
     }
@@ -116,7 +142,7 @@ describe('close_todo', () => {
 
   it('records a PENDING claim under the live capture session — nothing closes on the claim alone', () => {
     liveSession();
-    const { id } = addTodoTool({ text: TODO, repo_path: repo }) as any;
+    const { id } = addTodoTool({ description: CARD, text: TODO, repo_path: repo }) as any;
     git(repo, 'checkout', '-qb', 'fix/detect');
     const sha = commit('b.txt', 'fix detect');
 
@@ -133,7 +159,7 @@ describe('close_todo', () => {
   });
 
   it('confirms at once when the commit is already on the default branch', () => {
-    const { id } = addTodoTool({ text: TODO, repo_path: repo }) as any;
+    const { id } = addTodoTool({ description: CARD, text: TODO, repo_path: repo }) as any;
     const sha = commit('b.txt', 'fix detect on main');
     // No live session: a sha alone can confirm, so it is not refused.
     const r: any = closeTodoTool({ todo: TODO, reason: 'fixed on main', commit_sha: sha, repo_path: repo }, NO_ENV);
@@ -143,7 +169,7 @@ describe('close_todo', () => {
 
   it('a pending claim confirms once its branch merges', () => {
     liveSession();
-    addTodoTool({ text: TODO, repo_path: repo });
+    addTodoTool({ description: CARD, text: TODO, repo_path: repo });
     git(repo, 'checkout', '-qb', 'fix/detect');
     const sha = commit('b.txt', 'fix detect');
     expect((closeTodoTool({ todo: TODO, reason: 'done', commit_sha: sha, repo_path: repo }, NO_ENV) as any).state).toBe('pending');
@@ -159,8 +185,8 @@ describe('close_todo', () => {
 
   it('an ambiguous reference closes nothing and lists candidates', () => {
     liveSession();
-    addTodoTool({ text: 'verify the light-mode heatmap on the signed-in dashboard', repo_path: repo });
-    addTodoTool({ text: 'verify the light-mode modals on the signed-in dashboard', repo_path: repo });
+    addTodoTool({ description: CARD, text: 'verify the light-mode heatmap on the signed-in dashboard', repo_path: repo });
+    addTodoTool({ description: CARD, text: 'verify the light-mode modals on the signed-in dashboard', repo_path: repo });
     const r: any = closeTodoTool({ todo: 'verify the light-mode', reason: 'checked', repo_path: repo }, NO_ENV);
     expect(r.error).toMatch(/matches no single open TODO/);
     expect(r.candidates.map((c: any) => c.text).sort()).toEqual([
@@ -171,7 +197,7 @@ describe('close_todo', () => {
   });
 
   it('without a commit sha, refuses when the session cannot be identified', () => {
-    addTodoTool({ text: TODO, repo_path: repo });
+    addTodoTool({ description: CARD, text: TODO, repo_path: repo });
     expect((closeTodoTool({ todo: TODO, reason: 'done', repo_path: repo }, NO_ENV) as any).error).toMatch(/no live Origin session/);
     liveSession(SID, 'one');
     liveSession('ffff0000-9999-8888-7777-666655554444', 'two');
@@ -181,7 +207,7 @@ describe('close_todo', () => {
 
   it('requires a reason and rejects a sha the repo does not have', () => {
     liveSession();
-    addTodoTool({ text: TODO, repo_path: repo });
+    addTodoTool({ description: CARD, text: TODO, repo_path: repo });
     expect((closeTodoTool({ todo: TODO, reason: ' ', repo_path: repo }, NO_ENV) as any).error).toMatch(/reason is required/);
     expect((closeTodoTool({ todo: TODO, reason: 'x', commit_sha: 'deadbeef', repo_path: repo }, NO_ENV) as any).error).toMatch(/not a commit/);
   });
@@ -192,7 +218,7 @@ describe('get_repo_memory sees what the write tools record', () => {
 
   it('add_todo → listed; close_todo → pending; merged → gone', () => {
     liveSession();
-    const { id } = addTodoTool({ text: TODO, repo_path: repo }) as any;
+    const { id } = addTodoTool({ description: CARD, text: TODO, repo_path: repo }) as any;
 
     // No session entries at all: the TODO alone is memory.
     let mem = getRepoMemory({ repoPath: repo, includeDetail: true });

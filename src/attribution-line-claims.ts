@@ -39,6 +39,7 @@ import {
   projectCommitLineClaims,
   type CapturedTurn,
   type CommitBindingSource,
+  type CommitPatchSource,
   type ProjectionDeadline,
 } from './attribution-line-ranges.js';
 import {
@@ -236,7 +237,27 @@ export interface LineClaimOptions {
   budgetMs?: number;
   /** The clock the budget is measured on (tests inject one). */
   now?: () => number;
+  /**
+   * OR-70: a Mercurial or Subversion revision's reads (vcs-commit-patch-source.ts).
+   * Absent: Git at `repoPath`, exactly as before. With a non-Git source the
+   * ids are that VCS's full revision ids (never resolved from an abbreviation)
+   * and no range carries `iteration_index`: an hg/svn record has no
+   * `session.iterations` to name (OR-68 D5, schema rule S5).
+   */
+  source?: CommitPatchSource;
 }
+
+/** Budget of an hg `commit` hook or a svn tool hook: each hg/svn spawn costs ~100 ms, so 500 ms would always run out. */
+export const VCS_LINE_CLAIM_BUDGET_MS = 2_000;
+
+/**
+ * Budget of a `svn commit` tool call's projection. Its reads (`svn diff -c`,
+ * `svn log -v`, `svn cat` per file) go to the repository URL, which for a real
+ * RhodeCode is http(s) with authentication, not a local store as for hg; at
+ * 2000 ms it would almost always run out. Spent after the call returned, like
+ * the other late writers (LINE_CLAIM_LATE_BUDGET_MS).
+ */
+export const SVN_LINE_CLAIM_BUDGET_MS = LINE_CLAIM_LATE_BUDGET_MS;
 
 const degraded = (reason: string): LineClaimDecision => ({ status: 'degraded', reason });
 
@@ -273,20 +294,23 @@ export function lineClaimsForCommits(
     let caps: readonly SessionEditCapture[];
     let sightings: Map<string, CommitSighting>;
     let iterationBySha: Record<string, number>;
+    const source = opts.source && opts.source.vcs !== 'git' ? opts.source : undefined;
     try {
       caps = typeof captures === 'function' ? captures() : captures;
       if (!Array.isArray(caps) || caps.length === 0) return out;
       sightings = commitSightings(state);
-      iterationBySha = iterationIndexByShaFromState(state);
+      iterationBySha = source ? {} : iterationIndexByShaFromState(state);
     } catch (err) {
       debugLog('line-claims', 'capture preparation failed; lines not evaluated', { message: err instanceof Error ? err.message : String(err) });
       return out;
     }
     for (const raw of shas) {
-      const sha = canonicalCommitSha(repoPath, raw, deadline);
+      const sha = source
+        ? (source.isRevision((raw || '').toLowerCase()) ? (raw || '').toLowerCase() : null)
+        : canonicalCommitSha(repoPath, raw, deadline);
       if (!sha || Object.hasOwn(out, sha)) continue;
       try {
-        out[sha] = decideCommit(repoPath, sha, counts, sightings, iterationBySha, caps, deadline);
+        out[sha] = decideCommit(repoPath, sha, counts, sightings, iterationBySha, caps, deadline, source);
       } catch (err) {
         // One commit's failure never costs another its claims.
         out[sha] = degraded(err instanceof ProjectionTimeout ? 'timeout' : 'error');
@@ -306,6 +330,7 @@ function decideCommit(
   iterationBySha: Record<string, number>,
   captures: readonly SessionEditCapture[],
   deadline: ProjectionDeadline,
+  source?: CommitPatchSource,
 ): LineClaimDecision {
   const own = sightings.get(sha);
   if (!own || own.row === null) return { status: 'not_evaluated' };
@@ -330,7 +355,7 @@ function decideCommit(
     }));
   if (turns.length === 0) return { status: 'not_evaluated' };
   checkDeadline(deadline);
-  const projection = projectCommitLineClaims({ repoPath, commitSha: sha, turns, binding: own.via, deadline });
+  const projection = projectCommitLineClaims({ repoPath, commitSha: sha, turns, binding: own.via, deadline, ...(source && { source }) });
   if (projection.diagnostics.length > 0) {
     // Reasons only: never a path's content, never prompt text.
     const reasons: Record<string, number> = {};

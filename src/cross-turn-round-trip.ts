@@ -35,7 +35,7 @@ import fs from 'fs';
 import path from 'path';
 import { turnWindowEndShadow } from './restored-from-history.js';
 import { localTurnForServerRow } from './turn-index.js';
-import { withoutFiles, type InheritedFilesRow, type InheritedFilesState } from './drop-inherited-files.js';
+import { rowLineCounts, withoutFiles, type InheritedFilesRow, type InheritedFilesState } from './drop-inherited-files.js';
 
 export interface RoundTripDeps {
   /**
@@ -71,16 +71,6 @@ function rowFiles(pm: InheritedFilesRow): Set<string> {
   return out;
 }
 
-function countLines(diff: string): { added: number; removed: number } {
-  let added = 0;
-  let removed = 0;
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('+') && !line.startsWith('+++')) added++;
-    else if (line.startsWith('-') && !line.startsWith('---')) removed++;
-  }
-  return { added, removed };
-}
-
 function dropFromRow(pm: InheritedFilesRow, drop: Set<string>): void {
   pm.filesChanged = (Array.isArray(pm.filesChanged) ? pm.filesChanged : [])
     .filter((f) => typeof f === 'string' && !drop.has(norm(f)));
@@ -89,7 +79,7 @@ function dropFromRow(pm: InheritedFilesRow, drop: Set<string>): void {
   if (Array.isArray(pm.contentUnavailableFiles)) {
     pm.contentUnavailableFiles = pm.contentUnavailableFiles.filter((f) => !drop.has(norm(f)));
   }
-  const { added, removed } = countLines(`${pm.diff}\n${pm.uncommittedDiff || ''}`);
+  const { added, removed } = rowLineCounts(pm);
   pm.linesAdded = added;
   pm.linesRemoved = removed;
   if ((pm.filesChanged as string[]).length === 0 && !pm.diff.trim() && !String(pm.uncommittedDiff || '').trim()) {

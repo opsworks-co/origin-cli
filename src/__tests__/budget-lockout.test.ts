@@ -8,8 +8,9 @@
  * honors blocking exits, a stderr warning for the rest.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { budgetLockoutDecision } from '../commands/hooks.js';
+import { writeBlockReason } from '../budget-breach.js';
 
 describe('budgetLockoutDecision', () => {
   it('passes through when not blocked', () => {
@@ -18,8 +19,8 @@ describe('budgetLockoutDecision', () => {
     expect(budgetLockoutDecision({ agentSlug: 'claude-code' }).block).toBe(false);
   });
 
-  it('blocks Claude Code and Gemini (exit-2 capable hook protocols)', () => {
-    for (const slug of ['claude-code', 'gemini', 'Claude-Code']) {
+  it('blocks Claude Code, Gemini and Devin CLI (exit-2 capable hook protocols)', () => {
+    for (const slug of ['claude-code', 'gemini', 'Claude-Code', 'devin']) {
       const d = budgetLockoutDecision({ budgetBlocked: true, agentSlug: slug });
       expect(d.block).toBe(true);
       expect(d.warn).toBe(false);
@@ -59,5 +60,38 @@ describe('budgetLockoutDecision', () => {
     });
     expect(d.reason).toContain('Daily limit exceeded ($230.00 / $220.00)');
     expect(d.reason).toContain('ORIGIN_BUDGET_OVERRIDE=1');
+  });
+});
+
+describe('writeBlockReason', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const capture = () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((c: any) => { out.push(String(c)); return true; });
+    vi.spyOn(process.stderr, 'write').mockImplementation((c: any) => { err.push(String(c)); return true; });
+    return { out, err };
+  };
+
+  it('puts the reason on stdout for Devin, which shows stdout after "Prompt blocked:"', () => {
+    const { out, err } = capture();
+    writeBlockReason('[Origin Budget] over', 'devin', undefined);
+    expect(out.join('')).toBe('[Origin Budget] over\n');
+    expect(err.join('')).toBe('[Origin Budget] over\n');
+  });
+
+  it('also when only the session state names Devin (its claude-code hook twin)', () => {
+    const { out } = capture();
+    writeBlockReason('r', 'claude-code', 'devin');
+    expect(out.join('')).toBe('r\n');
+  });
+
+  it('keeps stdout clean for Claude Code and Gemini', () => {
+    const { out, err } = capture();
+    writeBlockReason('r', 'claude-code', 'claude-code');
+    writeBlockReason('r', 'gemini', undefined);
+    expect(out).toEqual([]);
+    expect(err.join('')).toBe('r\nr\n');
   });
 });

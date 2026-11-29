@@ -31,7 +31,9 @@ export async function endSession(data: {
   linesAdded?: number;
   linesRemoved?: number;
   costUsd?: number;
-  filesChanged?: string;
+  // An array on the wire: the API's old array-only check stored a JSON string
+  // here as [] (see mcp/session-end.ts).
+  filesChanged?: string[];
   durationMs?: number;
   // Full conversation transcript — JSON string of [{role, content}, …]. Without
   // this the Session tab only shows the synthesized prompt-only fallback,

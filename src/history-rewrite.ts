@@ -437,6 +437,29 @@ function mergeClaims(claims: Claim[], warnings: RewriteWarning[]): MergedClaims 
   return out;
 }
 
+/**
+ * OR-71: the commit-level contributions a rewrite carries from the v1 records
+ * of other revisions (a Mercurial changeset's predecessors), by the same rules
+ * as `rebuildRewrittenNote`: only the identity is carried (`commitLevelIdentity`),
+ * copies of one session merge, two models of one session drop the model, and
+ * copies that disagree on evidence/agent give no contribution (`conflicts`).
+ * The records are read as they are; their revision is not checked here.
+ */
+export function carryCommitLevelContributions(
+  sources: ReadonlyArray<{ id: string; record: Record<string, any> }>,
+): { contributions: Record<string, any>[]; conflicts: number; warnings: RewriteWarning[] } {
+  const warnings: RewriteWarning[] = [];
+  const claims: Claim[] = [];
+  for (const { id, record } of sources) {
+    const contributions = Array.isArray(record?.contributions) ? record.contributions : [];
+    contributions.forEach((c: unknown, index: number) => {
+      if (isPlainObject(c)) claims.push({ sha: id, contribution: commitLevelIdentity(c), index });
+    });
+  }
+  const merged = mergeClaims(claims, warnings);
+  return { contributions: [...merged.merged.values()], conflicts: merged.conflicts.size, warnings };
+}
+
 // ─── Carried line claims ────────────────────────────────────────────────────
 
 /** A claimant of a target line that no rebuilt contribution can be: the target's own record. */

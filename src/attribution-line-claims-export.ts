@@ -24,6 +24,9 @@
 //   5. document    claims whose identity and record fingerprint the same note
 //                  snapshot proves; every other line stays `unresolved`
 //
+// Mercurial and Subversion (OR-70) take vcs-line-claims-export.ts, which
+// reuses the document and file-entry code below; this Git path is unchanged.
+//
 // Read-only and offline: no fetch, no network, no note or ref is written. The
 // document carries no source or target text, prompt, session id, author or
 // note payload — only revisions, paths, line numbers, record indices, the
@@ -61,7 +64,11 @@ const GIT_CAP_MS = 60_000;
 
 /** Why the line-claims export produced no document. Never raised for one file's failure. */
 export class LineClaimsExportError extends Error {
-  constructor(readonly kind: 'usage' | 'git', message: string) {
+  /**
+   * `records_unavailable` (OR-70): an hg/svn export could not read its source
+   * records from Origin — the whole export fails, never "no claims".
+   */
+  constructor(readonly kind: 'usage' | 'git' | 'records_unavailable', message: string) {
     super(message);
     this.name = 'LineClaimsExportError';
   }
@@ -98,7 +105,7 @@ export type LineClaimsFile =
 export interface LineClaimsDocument {
   protocol: typeof LINE_CLAIMS_PROTOCOL;
   path_selection: typeof LINE_CLAIMS_PATH_SELECTION;
-  revision: { vcs: 'git'; id: string };
+  revision: { vcs: 'git' | 'hg' | 'svn'; id: string };
   producer: { name: string; version: string };
   status: 'complete' | 'paths_over_limit' | 'output_over_limit';
   sources: Record<string, { record_fingerprint: string }>;
@@ -113,7 +120,7 @@ export interface LineClaimsExportOptions {
 }
 
 /** Byte order of the UTF-8 encoding: the order the document lists paths and sources in. */
-function byBytes(a: string, b: string): number {
+export function byBytes(a: string, b: string): number {
   return Buffer.compare(Buffer.from(a, 'utf-8'), Buffer.from(b, 'utf-8'));
 }
 
@@ -234,7 +241,10 @@ function partitionLength(result: FileReanchorResult): number | null {
  * exported only when the snapshot it was proven on re-proves its identity AND
  * gives its record a `/1` fingerprint; otherwise its lines are unresolved.
  */
-function fileEntry(path: string, resolved: ResolvedFileAtRevision | undefined): { file: LineClaimsFile; sources: Map<string, string> } {
+export function fileEntry(
+  path: string,
+  resolved: Pick<ResolvedFileAtRevision, 'result' | 'identityOf'> | undefined,
+): { file: LineClaimsFile; sources: Map<string, string> } {
   const sources = new Map<string, string>();
   if (!resolved) return { file: { path, status: 'failed', failure: 'internal_error' }, sources };
   const { result } = resolved;
@@ -274,13 +284,19 @@ function fileEntry(path: string, resolved: ResolvedFileAtRevision | undefined): 
   return { file: { path, status: 'resolved', line_count: lineCount, claims, unresolved: mergeRuns(unresolved) }, sources };
 }
 
-function document(commit: string, status: LineClaimsDocument['status'], sources: Map<string, string>, files: LineClaimsFile[]): LineClaimsDocument {
+export function lineClaimsDocument(
+  commit: string,
+  status: LineClaimsDocument['status'],
+  sources: Map<string, string>,
+  files: LineClaimsFile[],
+  vcs: LineClaimsDocument['revision']['vcs'] = 'git',
+): LineClaimsDocument {
   const sorted: Record<string, { record_fingerprint: string }> = {};
   for (const rev of [...sources.keys()].sort(byBytes)) sorted[rev] = { record_fingerprint: sources.get(rev)! };
   return {
     protocol: LINE_CLAIMS_PROTOCOL,
     path_selection: LINE_CLAIMS_PATH_SELECTION,
-    revision: { vcs: 'git', id: commit },
+    revision: { vcs, id: commit },
     producer: { name: ATTRIBUTION_RECORD_PRODUCER, version: cliVersion() },
     status,
     sources: sorted,
@@ -288,7 +304,9 @@ function document(commit: string, status: LineClaimsDocument['status'], sources:
   };
 }
 
-const serialize = (doc: LineClaimsDocument) => JSON.stringify(doc) + '\n';
+export const serializeLineClaims = (doc: LineClaimsDocument) => JSON.stringify(doc) + '\n';
+const serialize = serializeLineClaims;
+const document = lineClaimsDocument;
 
 /**
  * The `origin-line-claims/1` document of `commitArg` in the repository at

@@ -106,6 +106,26 @@ function backtrack(a: string[], b: string[], trace: Int32Array[], d: number, off
   return ops.reverse();
 }
 
+/**
+ * `after` (bytes read from the working tree) with the line endings git holds
+ * for the file, when `before` came from git.
+ *
+ * A checkout with `core.autocrlf` (every Windows clone by default) keeps CRLF
+ * on disk and LF in the object store, so a before-state read from a blob and
+ * an after-state read from disk share no line and the diff is the whole file.
+ * Session 9ead5013 turn 3 added 8 lines to a 103-line template and was
+ * recorded as `@@ -1,103 +1,111 @@`. git's own diff of that file shows the 8.
+ *
+ * Only when `before` has no CR at all: a file that is CRLF in git is compared
+ * as it is. Known limit: a turn that converts an LF file to CRLF in a repo
+ * with no conversion configured is shown without that change.
+ */
+export function withGitLineEndings(before: string | null, after: string | null): string | null {
+  if (before === null || after === null) return after;
+  if (before.includes('\r') || !after.includes('\r\n')) return after;
+  return after.replace(/\r\n/g, '\n');
+}
+
 export interface FileDiffInput {
   /** Repo-relative path, forward slashes. */
   file: string;

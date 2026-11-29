@@ -9,6 +9,7 @@
 import fs from 'fs';
 import path from 'path';
 import { loadConfig } from './config.js';
+import { isGovernedRemote, resolveRemoteUrl } from './rhodecode-governance.js';
 
 type RepoPromptSetting = { kind: 'set'; value: boolean } | { kind: 'unset'; seals: boolean } | { kind: 'invalid' };
 
@@ -50,6 +51,9 @@ function repoPromptSetting(repoPath: string): RepoPromptSetting {
 //     machine config (~/.origin/config.json), and only a literal `true` there;
 //   - .origin.json is unreadable, not a JSON object, or has the key with any
 //     other type → metadata only, without consulting the machine.
+//   - OR-108: a RhodeCode-governed repository (rhodecode-governance.ts) →
+//     metadata only, before and above every opt-in: there the prompts are
+//     read only through RhodeCode's prompt grant.
 //
 // Notes written earlier are not rewritten; `origin scrub-notes --push` cleans
 // them.
@@ -61,11 +65,13 @@ export function shouldIncludePromptText(repoPath: string): boolean {
  * Where the decision came from, for a user who has to change it: `repo` its
  * .origin.json key, `repo-invalid` a broken .origin.json, `repo-sealed` its
  * notesEncryptPrompts, `machine` an explicit key in ~/.origin/config.json,
- * `default` nobody set anything (metadata only).
+ * `default` nobody set anything (metadata only), `rhodecode-governed` the
+ * repo's remote is RhodeCode-governed (OR-108), whatever anyone opted into.
  */
-export type PromptTextSource = 'repo' | 'repo-invalid' | 'repo-sealed' | 'machine' | 'default';
+export type PromptTextSource = 'repo' | 'repo-invalid' | 'repo-sealed' | 'machine' | 'default' | 'rhodecode-governed';
 
 export function promptTextDecision(repoPath: string): { include: boolean; source: PromptTextSource } {
+  if (isGovernedRemote(repoPath)) return { include: false, source: 'rhodecode-governed' };
   const repo = repoPromptSetting(repoPath);
   if (repo.kind === 'set') return { include: repo.value, source: 'repo' };
   if (repo.kind === 'invalid') return { include: false, source: 'repo-invalid' };
@@ -169,6 +175,8 @@ function validSnapshotRepo(value: unknown): value is string {
  *     choosing a separate snapshot store is not consent to publish the branch
  *     in the repository. An invalid value pushes nowhere.
  *   - otherwise `origin`, with the prompt opt-in or `pushStrategy: 'always'`.
+ *   - OR-108: never to a RhodeCode-governed remote — `origin` or a
+ *     `snapshotRepo` on a governed host — whatever the strategy says.
  */
 export function sessionBranchPushTarget(
   repoPath: string,
@@ -179,7 +187,10 @@ export function sessionBranchPushTarget(
   if (strategy === 'false') return null;
   if (strategy === 'prompt' && trigger !== 'pre-push') return null;
   if (config?.snapshotRepo !== undefined && config.snapshotRepo !== '') {
-    return validSnapshotRepo(config.snapshotRepo) ? { kind: 'snapshot', remote: config.snapshotRepo } : null;
+    if (!validSnapshotRepo(config.snapshotRepo)) return null;
+    if (isGovernedRemote(repoPath, resolveRemoteUrl(repoPath, config.snapshotRepo))) return null;
+    return { kind: 'snapshot', remote: config.snapshotRepo };
   }
+  if (isGovernedRemote(repoPath)) return null;
   return shouldIncludePromptText(repoPath) || strategy === 'always' ? { kind: 'origin' } : null;
 }

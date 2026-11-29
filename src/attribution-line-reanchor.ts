@@ -57,6 +57,22 @@ import { GitBatchError, catFileCheck, gitWithin, noteBlobs, readBlobs, readObjec
 
 const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const ZERO_SHA = /^0+$/;
+const HG_NODE = /^[0-9a-f]{40}$/;
+const SVN_REVISION = /^[1-9][0-9]{0,9}$/;
+
+/** The version control systems a revision id can belong to (OR-70). */
+export type ReanchorVcs = 'git' | 'hg' | 'svn';
+
+/**
+ * A full revision id of `vcs`: Git's 40/64 hex (as before), a Mercurial node
+ * (40 hex) or a Subversion revision number (no leading zero). Never an
+ * abbreviation.
+ */
+export function isFullRevisionOf(vcs: ReanchorVcs, revision: string): boolean {
+  if (vcs === 'hg') return HG_NODE.test(revision);
+  if (vcs === 'svn') return SVN_REVISION.test(revision);
+  return FULL_SHA.test(revision);
+}
 
 /** Default wall-clock budget of one `reanchorFileAtRevision` call. */
 export const REANCHOR_BUDGET_MS = 5_000;
@@ -113,7 +129,8 @@ export type LineReanchorReason =
   | 'source_oversized'
   | 'source_mismatch'      // the source blob's line is not the text blame reported
   | 'ambiguous_alignment'  // not every optimal alignment pins the source line here
-  | 'duplicate_source';    // two target lines claim the same source line
+  | 'duplicate_source'     // two target lines claim the same source line
+  | 'copied_origin';       // hg/svn: the history reached the line through a file COPY (OR-70 D5/D6)
 
 /** Why the whole file produced nothing. */
 export type FileReanchorFailure =
@@ -164,6 +181,12 @@ export interface BlameOrigin {
   content: string;
   /** Blame stopped here without reaching the true origin. */
   boundary: boolean;
+  /**
+   * Set only by a non-Git orchestration (OR-70): the line is unresolved for
+   * this reason before any record is read — e.g. `copied_origin`, or a svn
+   * line no optimal alignment pins to one source line. Git never sets it.
+   */
+  reason?: LineReanchorReason;
 }
 
 export type BlameParse = { ok: true; origins: BlameOrigin[] } | { ok: false };
@@ -366,6 +389,32 @@ function readSourceRecord(noteText: string | null, revision: string): SourceReco
 }
 
 /**
+ * OR-70: a record delivered as a value (an hg/svn record read from Origin, not
+ * a note) through the same `readRecord` and exact-revision check as a note:
+ * its view, and the canonical record behind it when there is one.
+ */
+export function recordSourceOf(record: unknown, vcs: ReanchorVcs, revision: string): { view: SourceRecordView; record: any | null } {
+  if (record === undefined || record === null) return { view: { kind: 'no_record' }, record: null };
+  const read = readRecord(record);
+  if (read.status === 'unsupported') return { view: { kind: 'unsupported' }, record: null };
+  if (read.status === 'invalid') return { view: { kind: 'invalid' }, record: null };
+  const rev = read.record.revision;
+  if (rev?.vcs !== vcs || rev?.id !== revision) return { view: { kind: 'wrong_revision' }, record: null };
+  return { view: viewOfRecord(read.record), record: read.record };
+}
+
+/**
+ * The identity behind `claim` in an already read canonical `record` whose
+ * view is `view` — claimIdentity without the note: the whole claim is proven
+ * again first. `fingerprint` is the record's `/1` fingerprint, computed once
+ * per record by the caller.
+ */
+export function claimIdentityInRecord(record: any, view: SourceRecordView, claim: ReanchoredLineClaim, fingerprint: string | null): ContributionIdentity | null {
+  if (record === null || record === undefined || !claimProvenBy(view, claim)) return null;
+  return identityInRecord(record, claim.contribution_index, fingerprint);
+}
+
+/**
  * What the note on `revision` proves, line by line (readSourceRecord). The
  * view holds positions, not the record.
  */
@@ -559,6 +608,12 @@ export interface ReanchorFileInput {
   /** The source file's text; null when unreadable. Called at most once per pair. */
   sourceText: (revision: string, path: string) => string | null;
   deadline?: ProjectionDeadline;
+  /**
+   * OR-70: the VCS of every revision here. Default `git`, unchanged. For hg
+   * and svn the revision ids are checked by isFullRevisionOf and there is no
+   * uncommitted (all-zero) line.
+   */
+  vcs?: ReanchorVcs;
 }
 
 type LineState =
@@ -576,11 +631,12 @@ type LineState =
  */
 export function reanchorFileClaims(input: ReanchorFileInput): FileReanchorResult {
   const { targetRevision, targetPath, deadline } = input;
+  const vcs = input.vcs ?? 'git';
   const fail = (failure: FileReanchorFailure): FileReanchorResult =>
     ({ target_revision: targetRevision, target_path: targetPath, status: 'failed', failure, claims: [], unresolved: [] });
 
   try {
-    if (!FULL_SHA.test(targetRevision)) return fail('not_full_sha');
+    if (!isFullRevisionOf(vcs, targetRevision)) return fail('not_full_sha');
     if (!isCanonicalRepoPath(targetPath)) return fail('unsafe_path');
     if (targetPath.toLowerCase().endsWith('.ipynb')) return fail('notebook');
     const problem = textProblem(input.targetText);
@@ -602,7 +658,8 @@ export function reanchorFileClaims(input: ReanchorFileInput): FileReanchorResult
       return v;
     };
     const states: LineState[] = origins.map((o): LineState => {
-      if (ZERO_SHA.test(o.sourceRevision)) return { reason: 'uncommitted' };
+      if (o.reason !== undefined) return { reason: o.reason };
+      if (vcs === 'git' && ZERO_SHA.test(o.sourceRevision)) return { reason: 'uncommitted' };
       if (o.boundary) return { reason: 'boundary' };
       if (o.sourcePath === null || !isCanonicalRepoPath(o.sourcePath)) return { reason: 'unsafe_path' };
       const match = matchSourceClaim(viewOf(o.sourceRevision), o.sourcePath, o.sourceLine);

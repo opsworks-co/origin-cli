@@ -29,6 +29,8 @@ import os from 'os';
 import path from 'path';
 import { agyWatchDonePath, agyWatchLockPath, buildMemoryEntry, deriveAgyRoots, ensureDetachedJournalWatcher, nestedRepoFilesWritten, scheduleMemoryBriefRefresh, scopeAgyDiffToSessionEdits } from '../hooks.js';
 import { newCaptureStamp } from '../../capture-stamp.js';
+import { queueAgyCodeMapHint } from '../../codemap/agy-hint.js';
+import { variantAllowsFileCards } from '../../context-variant.js';
 import { compareResolverWithPasses, createTurnObserver, observeReconstruction, onlyDifferences } from '../../resolve-turn.js';
 
 
@@ -637,6 +639,17 @@ export async function handleAntigravity(event: string, input: Record<string, any
     const verdict = agyEvaluatePreTool(input.toolCall, cache);
     if (verdict.decision === 'deny') {
       debugLog('pre-tool-use', 'antigravity DENY', { reason: verdict.reason });
+    }
+    // The code map's answer for a search this call makes. agy shows the agent
+    // nothing from this reply but `decision`, so the answer is queued here and
+    // handed over by the PreInvocation hook before the model's next step
+    // (codemap/agy-hint.ts). Silent: the reply below stays the bare decision.
+    const hintRoot = cache?.workRoot || cache?.repoPath;
+    if (cid && hintRoot && verdict.decision === 'allow' && variantAllowsFileCards()) {
+      try {
+        const queued = queueAgyCodeMapHint(cid, input.toolCall, hintRoot);
+        if (queued) debugLog('pre-tool-use', 'antigravity code map hint queued', { count: queued });
+      } catch { /* enrichment — the decision still goes out */ }
     }
     process.stdout.write(JSON.stringify(verdict) + '\n');
     return;

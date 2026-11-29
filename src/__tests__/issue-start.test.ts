@@ -17,7 +17,7 @@ import {
   readSessionClaims, dropSessionClaim,
 } from '../issue-link.js';
 import { pickResume, sessionOnThisComputer } from '../issue-clarify.js';
-import { checkoutIssueBranch, findOnPath, issueStartCommand, issueWorktreePath, listBackgroundRuns, resolveIssue, type IssueStartDeps } from '../commands/issue-start.js';
+import { checkoutIssueBranch, claudeHelpHasAutoMode, findOnPath, issueStartCommand, issueWorktreePath, latestRunSessionIdOf, listBackgroundRuns, resolveIssue, withRunId, type IssueStartDeps } from '../commands/issue-start.js';
 import { hydrateWorktreeIgnoredFiles } from '../worktree-hydration.js';
 
 function sh(cwd: string, ...args: string[]): string {
@@ -129,6 +129,9 @@ describe('issue prompt (shared with the API)', () => {
     const fix = buildIssuePrompt({ shortId: 'fix-0694', title: 'Fix 8 review findings', source: 'review', description });
     expect(fix).toContain('### 8. Finding 8');
     expect(fix).not.toContain('…');
+    // A switch-off an agent does (source "revert") carries a diff: the same room.
+    const off = buildIssuePrompt({ shortId: 'revert-ab12', title: 'Switch off prompt #3', source: 'revert', description });
+    expect(off).toContain('### 8. Finding 8');
     // Any other issue keeps the usual cap.
     const plain = buildIssuePrompt({ shortId: 'ISS-1', title: 'Fix 8 review findings', description });
     expect(plain.length).toBeLessThanOrEqual(ISSUE_PROMPT_MAX_CHARS);
@@ -264,6 +267,42 @@ describe('issue prompt (shared with the API)', () => {
     expect(pickResume([asked], 'claude', undefined)).toMatchObject({ agentSessionId: 's1' });
   });
 
+  it('the newest run for a resume is the newest that launched an agent', () => {
+    // A runner Start queues its own row before the CLI reads the issue, and a
+    // Start that stopped on a question leaves a not_started one: neither is
+    // "a run after the one that asked" (2026-11-17, fix-177c never resumed).
+    expect(latestRunSessionIdOf([{ status: 'claimed', sessionId: null }, { status: 'not_started', sessionId: null }, { status: 'done', sessionId: 'row-1' }])).toBe('row-1');
+    expect(latestRunSessionIdOf([{ status: 'queued', sessionId: null }, { status: 'done', sessionId: 'row-1' }])).toBe('row-1');
+    // A run that did launch and linked no session still counts as the newest.
+    expect(latestRunSessionIdOf([{ status: 'started', sessionId: null }, { status: 'done', sessionId: 'row-1' }])).toBeNull();
+    expect(latestRunSessionIdOf([{ status: 'not_started', sessionId: null }])).toBeUndefined();
+    expect(latestRunSessionIdOf([])).toBeUndefined();
+    expect(latestRunSessionIdOf(undefined)).toBeUndefined();
+  });
+
+  it('reads from `claude --help` whether --permission-mode takes auto', () => {
+    const now = [
+      '  --output-format <format>              Output format (choices: "text", "json")',
+      '  --permission-mode <mode>              Permission mode to use for the session',
+      '                                        (choices: "acceptEdits", "auto",',
+      '                                        "bypassPermissions", "manual",',
+      '                                        "dontAsk", "plan")',
+      '  --permission-prompts <target>         Who answers: "host" or "none"',
+    ].join('\n');
+    const old = [
+      '  --permission-mode <mode>              Permission mode to use for the session',
+      '                                        (choices: "acceptEdits",',
+      '                                        "bypassPermissions", "default",',
+      '                                        "dontAsk", "plan")',
+      '  --plugin-dir <paths...>               Load plugins from a directory (default: "auto")',
+    ].join('\n');
+    expect(claudeHelpHasAutoMode(now)).toBe(true);
+    expect(claudeHelpHasAutoMode(old)).toBe(false);
+    expect(claudeHelpHasAutoMode('Usage: claude [options]')).toBeNull();
+    expect(agentBackgroundArgv('claude', 'p', '/g', { claudeAutoMode: false })).toEqual(['claude', '-p', 'p', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(git:*)']);
+    expect(agentBackgroundArgv('claude', 'p', '/g', { claudeAutoMode: false, resumeSessionId: 's1' })).toEqual(['claude', '-p', 'p', '--resume', 's1', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(git:*)']);
+  });
+
   it('runs headless with each agent\'s scoped unattended mode', () => {
     const g = '/repo/.git';
     expect(agentBackgroundArgv('claude', 'p', g)).toEqual(['claude', '-p', 'p', '--permission-mode', 'auto']);
@@ -295,6 +334,22 @@ describe('issue prompt (shared with the API)', () => {
     expect(agentLaunchArgv('antigravity', 'p')).toEqual(['agy', '-i', 'p']);
     expect(agentLaunchArgv('print', 'p')).toBeNull();
     expect(startCommandText('ISS-12', 'codex')).toBe('origin issue start ISS-12 --agent codex');
+  });
+
+  it('puts a chosen model right after the binary, after `exec` for codex exec; print has none', () => {
+    expect(agentLaunchArgv('claude', 'p', 'claude-opus-5-5')).toEqual(['claude', '--model', 'claude-opus-5-5', 'p']);
+    expect(agentLaunchArgv('codex', 'p', 'gpt-6.1')).toEqual(['codex', '-m', 'gpt-6.1', 'p']);
+    expect(agentLaunchArgv('gemini', 'p', 'gemini-2.5-pro')).toEqual(['gemini', '-m', 'gemini-2.5-pro', '-i', 'p']);
+    expect(agentLaunchArgv('cursor', 'p', 'claude-opus-5-5-medium')).toEqual(['cursor-agent', '--model', 'claude-opus-5-5-medium', 'p']);
+    expect(agentLaunchArgv('copilot', 'p', 'gpt-6.1-sol')).toEqual(['copilot', '--model', 'gpt-6.1-sol', '-i', 'p']);
+    expect(agentLaunchArgv('antigravity', 'p', 'gemini-4-argon-medium')).toEqual(['agy', '--model', 'gemini-4-argon-medium', '-i', 'p']);
+    expect(agentBackgroundArgv('cursor', 'p', '/g', { model: 'composer-2.5' })).toEqual(['cursor-agent', '--model', 'composer-2.5', '-p', 'p', '--trust']);
+    expect(agentBackgroundArgv('antigravity', 'p', '/g', { model: 'gemini-4-argon-medium', antigravityProject: 'pr1' })).toEqual(['agy', '--model', 'gemini-4-argon-medium', '-p', 'p', '--project', 'pr1', '--print-timeout', '120m']);
+    expect(agentLaunchArgv('print', 'p', 'x')).toBeNull();
+    expect(agentLaunchArgv('claude', 'p', null)).toEqual(['claude', 'p']);
+    expect(agentBackgroundArgv('codex', 'p', '/g', { model: 'gpt-6.1' })).toEqual(['codex', 'exec', '-m', 'gpt-6.1', '-s', 'workspace-write', '--add-dir', '/g', 'p']);
+    expect(agentBackgroundArgv('codex', 'p', '/g', { model: 'gpt-6.1', resumeSessionId: 's1' })).toEqual(['codex', 'exec', '-m', 'gpt-6.1', '-s', 'workspace-write', '--add-dir', '/g', 'resume', 's1', 'p']);
+    expect(agentBackgroundArgv('claude', 'p', '/g', { model: 'claude-haiku-5-5' })).toEqual(['claude', '--model', 'claude-haiku-5-5', '-p', 'p', '--permission-mode', 'auto']);
   });
 });
 
@@ -541,6 +596,13 @@ describe('origin issue start', () => {
     expect(process.exitCode).toBe(2);
     expect(d.logs.join('\n')).toContain('a race needs a branch per agent');
     process.exitCode = undefined;
+    // An arm a machine runner claimed (--branch <b> --race-arm): the branch the server named, refused on a review fix too.
+    expect(await issueStartCommand('ISS-13', { agent: 'claude', branch: 'issue/ISS-13-x-claude-box', raceArm: true }, d)).toBeNull();
+    expect(process.exitCode).toBe(2);
+    process.exitCode = undefined;
+    sh(repo, 'checkout', '-q', 'main');
+    const arm = await issueStartCommand('ISS-12', { agent: 'claude', branch: 'issue/ISS-12-retry-webhook-delivery-claude-build-box', raceArm: true, publish: false }, deps(repo, { env: { PATH: bin }, connected: () => true, api: apiFor([]), run: async () => 0 }));
+    expect(arm?.branch).toBe('issue/ISS-12-retry-webhook-delivery-claude-build-box');
   });
 
   it('stops when someone is already on the issue, names them, and starts with --force', async () => {
@@ -566,6 +628,22 @@ describe('origin issue start', () => {
 
     const r = await issueStartCommand('ISS-12', { agent: 'claude', force: true }, deps(repo, { env: { PATH: bin }, connected: () => true, api, run: async () => 0, publish: () => 'published' }));
     expect(r?.launched?.[0]).toBe(exe);
+  });
+
+  it('--model starts the agent on that model; a bad name, or print, is refused', async () => {
+    const out = path.join(bin, 'claude.argv.json');
+    fakeAgent(bin, 'claude', out);
+    const r = await issueStartCommand('ISS-12', { agent: 'claude', model: 'claude-sonnet-5-5' }, deps(repo, { env: { PATH: bin }, connected: () => true, api: apiFor([]), run: async () => 0, publish: () => 'published' }));
+    expect(r?.launched?.slice(1, 3)).toEqual(['--model', 'claude-sonnet-5-5']);
+
+    const bad = deps(repo, { env: { PATH: bin }, connected: () => true, api: apiFor([]) });
+    expect(await issueStartCommand('ISS-12', { agent: 'claude', model: 'x; rm -rf /' }, bad)).toBeNull();
+    expect(process.exitCode).toBe(2);
+    process.exitCode = undefined;
+    const print = deps(repo, { env: { PATH: bin }, connected: () => true, api: apiFor([]) });
+    expect(await issueStartCommand('ISS-12', { agent: 'print', model: 'gpt-6.1' }, print)).toBeNull();
+    expect(print.logs.join('\n')).toContain('--model needs an agent to run');
+    process.exitCode = undefined;
   });
 
   it('hands over the prompt edited on Origin as written, without building one', async () => {
@@ -814,6 +892,37 @@ describe('origin issue start', () => {
       expect(started).toHaveLength(2);
     });
 
+    // 2026-11-28: Start on a Mac with an older Claude Code failed at once:
+    // "option '--permission-mode <mode>' argument 'auto' is invalid".
+    it('a Claude Code with no auto mode runs with edits and git, and says to update', async () => {
+      const exe = writeAgent(bin, 'claude', 'process.exit(0);');
+      const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'origin-runs-'));
+      cleanup.push(runsDir);
+      const probed: string[] = [];
+      const d = deps(repo, {
+        env: { PATH: bin }, connected: () => true, api: apiFor([]), runsDir,
+        spawnBackground: () => 4242,
+        claudeAutoMode: (e: string) => { probed.push(e); return false; },
+      });
+      const r = await issueStartCommand('ISS-12', { agent: 'claude', background: true }, d);
+      cleanup.push(path.dirname(r!.worktree!));
+      expect(probed).toEqual([exe]);
+      expect(JSON.parse(fs.readFileSync(r!.background!.record, 'utf-8')).argv)
+        .toEqual([exe, '-p', r!.prompt, '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(git:*)']);
+      expect(d.logs.join('\n')).toContain('claude update');
+    });
+
+    it('a Claude Code whose help can\'t be read still runs in auto mode', async () => {
+      const exe = writeAgent(bin, 'claude', 'process.exit(0);');
+      const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'origin-runs-'));
+      cleanup.push(runsDir);
+      const d = deps(repo, { env: { PATH: bin }, connected: () => true, api: apiFor([]), runsDir, spawnBackground: () => 4242, claudeAutoMode: () => null });
+      const r = await issueStartCommand('ISS-12', { agent: 'claude', background: true }, d);
+      cleanup.push(path.dirname(r!.worktree!));
+      expect(JSON.parse(fs.readFileSync(r!.background!.record, 'utf-8')).argv).toEqual([exe, '-p', r!.prompt, '--permission-mode', 'auto']);
+      expect(d.logs.join('\n')).not.toContain('claude update');
+    });
+
     it('`issue runs` reports a run stopped at its limit as timed out', () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'origin-runs-'));
       cleanup.push(dir);
@@ -904,12 +1013,43 @@ describe('origin issue start', () => {
         expect(runs[0].detail).toContain('needs an answer before an agent can work on it alone');
       });
 
+      it('auto-answer: takes the guesses without asking, keeps them on the issue, and starts', async () => {
+        writeAgent(bin, 'claude', 'process.exit(0);');
+        const posted: any[] = [];
+        const started: string[] = [];
+        let asked = 0;
+        const api = withQuestions([], {
+          getIssue: async (_r: string, id: string) => ({ shortId: id, title: 'Retry webhook delivery', description: 'It drops on 502.', status: 'open', source: null, clarifications: [], autoAnswerOn: true }),
+          postIssueQuestions: async (_r: string, _s: string, data: any) => {
+            posted.push(data);
+            return { clarifications: data.questions.map((q: any, i: number) => ({ id: `q${i}`, ...q, from: 'preflight', agent: 'claude', agentSessionId: null })) };
+          },
+        });
+        const d = deps(repo, {
+          env: { PATH: bin }, connected: () => true, api, runsDir: runsDir(), spawnBackground: (rec: string) => { started.push(rec); return 1; },
+          preflight: async () => ({ ready: false, brief: '', questions: ['Which endpoint?', 'Log it?'], suggestions: ['/hooks/github — the only one that retries', ''] }),
+          ask: async () => { asked++; return null; },
+        });
+        const r = await issueStartCommand('ISS-12', { agent: 'claude', background: true }, d);
+        cleanup.push(path.dirname(issueWorktreePath(repo, 'issue/ISS-12-retry-webhook-delivery')));
+        expect(asked).toBe(0);
+        expect(started).toHaveLength(1);
+        expect(posted[0].questions).toEqual([
+          { question: 'Which endpoint?', answer: '/hooks/github — the only one that retries', suggestion: '/hooks/github — the only one that retries', auto: true },
+          { question: 'Log it?', answer: null, suggestion: null },
+        ]);
+        expect(r!.prompt).toContain('A: /hooks/github — the only one that retries');
+        // The question with no guess is the agent's to decide while it works.
+        expect(r!.prompt).toContain('Nobody will answer questions on this issue');
+        expect(r!.prompt).not.toContain('stop and ask it as a question');
+      });
+
       it('--no-preflight, an agent that can\'t, and a race arm skip the pass', async () => {
         writeAgent(bin, 'claude', 'process.exit(0);');
         writeAgent(bin, 'gemini', 'process.exit(0);');
         let calls = 0;
         const base = { env: { PATH: bin }, connected: () => true, api: apiFor([]), runsDir: runsDir(), spawnBackground: () => 1, preflight: async () => { calls++; return null; } };
-        for (const opts of [{ agent: 'claude', preflight: false }, { agent: 'gemini' }, { agent: 'claude', branchSuffix: 'claude' }]) {
+        for (const opts of [{ agent: 'claude', preflight: false }, { agent: 'gemini' }, { agent: 'claude', branchSuffix: 'claude' }, { agent: 'claude', branch: 'issue/ISS-12-retry-webhook-delivery-claude-box', raceArm: true }]) {
           const r = await issueStartCommand('ISS-12', { background: true, ...opts }, deps(repo, base));
           cleanup.push(path.dirname(r!.worktree!));
         }
@@ -1259,5 +1399,16 @@ describe('issueBusy and the force link', () => {
     expect(url).toContain('&force=1');
     expect(parseIssueLaunchUrl(url)).toMatchObject({ background: true, force: true });
     expect(parseIssueLaunchUrl(issueLaunchUrl('r1', 'ISS-1', 'claude'))?.force).toBeFalsy();
+  });
+});
+
+describe('--run-id (a run a runner claimed from the web\'s Start menu)', () => {
+  it('names that run on every run report, and changes nothing without one', async () => {
+    const sent: any[] = [];
+    const deps = { api: { startIssueRun: async (_r: string, _s: string, d: any) => { sent.push(d); return { id: 'x' }; } } } as unknown as IssueStartDeps;
+    expect(withRunId(deps, undefined)).toBe(deps);
+    expect(withRunId(deps, '  ')).toBe(deps);
+    await withRunId(deps, 'run-5').api!.startIssueRun!('repo-1', 'app-3', { agent: 'claude', branch: null, background: true, hostname: 'box' });
+    expect(sent).toEqual([{ agent: 'claude', branch: null, background: true, hostname: 'box', runId: 'run-5' }]);
   });
 });

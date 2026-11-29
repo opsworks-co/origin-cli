@@ -2,11 +2,11 @@
 // answered nothing sat Running at 0% CPU until it was killed by hand
 // (2026-10-12). The supervisor gives each run a wall-clock limit and stops
 // the agent's whole process group — the agent and every tool it started.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { describeLimit, superviseRun } from '../background-supervisor.js';
+import { describeLimit, superviseRun, sendRunEnd, RUN_END_RETRY_MS, RUN_END_TIMEOUT_MS } from '../background-supervisor.js';
 
 // The fake agent is a node script run by this node — native Windows has no
 // /bin/sh. `dir` reaches it as process.argv[2].
@@ -80,5 +80,27 @@ describe('superviseRun', () => {
   it('describes limits in minutes', () => {
     expect(describeLimit(120 * 60_000)).toBe('120 min');
     expect(describeLimit(1500)).toBe('2s');
+  });
+});
+
+describe('the run end report', () => {
+  const err = (status?: number) => Object.assign(new Error('x'), status ? { status } : {});
+
+  it('tries again on a timeout or a server error, and stops once the server takes it', async () => {
+    const sleeps: number[] = [];
+    let n = 0;
+    const send = vi.fn(async (timeoutMs: number) => { expect(timeoutMs).toBe(RUN_END_TIMEOUT_MS); if (++n < 3) throw n === 1 ? new Error('The operation was aborted') : err(503); });
+    expect(await sendRunEnd(send, async (ms) => { sleeps.push(ms); })).toBe(true);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(sleeps).toEqual(RUN_END_RETRY_MS.slice(0, 2));
+  });
+
+  it('gives up after its last try, and at once on a 4xx', async () => {
+    const down = vi.fn(async () => { throw err(502); });
+    expect(await sendRunEnd(down, async () => {})).toBe(false);
+    expect(down).toHaveBeenCalledTimes(RUN_END_RETRY_MS.length + 1);
+    const gone = vi.fn(async () => { throw err(404); });
+    expect(await sendRunEnd(gone, async () => {})).toBe(false);
+    expect(gone).toHaveBeenCalledTimes(1);
   });
 });

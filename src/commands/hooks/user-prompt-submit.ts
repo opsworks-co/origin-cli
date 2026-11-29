@@ -10,8 +10,8 @@ import { discoverGeminiTranscriptPath, readGeminiModel } from '../../agents/gemi
 import { isSpecificModel, sessionMatchesAgent } from '../../agents/registry.js';
 import { api, readAuthStatus } from '../../api.js';
 import { buildAttributionContext } from '../../attribution.js';
-import { BUDGET_BLOCKING_AGENTS, buildBudgetWarningBanner } from '../../budget-breach.js';
-import { contentionAdvice, detectContention, neverRanATurn, noteContendersBack, noteContendersGone, peerIdleSinceMs, peerLastActivityMs } from '../../checkout-contention.js';
+import { BUDGET_BLOCKING_AGENTS, buildBudgetWarningBanner, writeBlockReason } from '../../budget-breach.js';
+import { contentionAdvice, detectContention, livePeers, noteContendersBack, noteContendersGone } from '../../checkout-contention.js';
 import { ensureConfigDir, isConnectedMode, loadAgentConfig, loadConfig, loadRepoConfig, saveAgentConfig } from '../../config.js';
 import { assembleRepoContext } from '../../context-injection.js';
 import { debugLog } from '../../debug-log.js';
@@ -30,11 +30,13 @@ import { buildOpenTodosContext, buildSessionTodosContext } from '../../todo.js';
 import { samePath as samePathNormalized } from '../../paths.js';
 import { redactSecrets } from '../../redaction.js';
 import { buildRepoBriefContext } from '../../repo-brief.js';
+import { buildCodeMapContext } from '../../codemap/context.js';
 import { carryForwardTurnState, findDuplicateStateForSession } from '../../session-dedup.js';
 import { isEmptyWorktreeBootstrap, restampWorktreeBootstrap } from '../../worktree-bootstrap.js';
 import { buildDurationBlockMessage, parseSessionLimits } from '../../session-limits.js';
 import { clearSessionState, closeTurn, discoverGitRoot, markTurnClosedOnDisk, findPriorStateForConversation, getBranch, getCanonicalRepoPath, getGitCommonDir, getGitRoot, getHeadSha, getStatePath, getWorkingGitRoot, isHeartbeatAlive, isPendingReservation, isProvisionalSessionId, listActiveSessions, loadSessionState, markSkippedPromptBaselines, promptHistoryFromPriorState, promptsTheHookMissed, recordPromptShadow, recordPromptWorkTreeShadow, recordPromptSubmittedAt, resolveSessionBranch, samePromptText, saveSessionState, sessionTagFor, stampCaptured, startHeartbeat } from '../../session-state.js';
 import type { SessionState } from '../../session-state.js';
+import { findNonGitVcsRoot, nonGitVcsRemoteUrl } from '../../vcs-root.js';
 import { openTurnLiveness } from '../../turn-liveness.js';
 import { turnIsClosed } from '../../turn-commit-scope.js';
 import { samePath, sessionWorkTree } from '../../session-worktree.js';
@@ -59,6 +61,7 @@ import { STABLE_SESSION_ID_AGENTS, agentsMdExpected, agentsMdLoadedInTranscript,
 import { budgetRowDiffs, withCutFiles } from '../../budgeted-row-diff.js';
 import { partsField, replyTextPart, type DisplayPart } from '../../display-parts.js';
 import { resolveAgentOwner } from '../../process-owner.js';
+import { maybeSpawnCodeMapBuild } from '../../codemap/background.js';
 
 
 export function retroactiveTurnFiles(
@@ -538,7 +541,7 @@ export function stateMatchesIncomingChat(
 // it on session PATCH responses and heartbeat pings; the flag is persisted
 // in session state. These helpers turn it into hook decisions: user-prompt-
 // submit blocks new prompts and pre-tool-use blocks tool calls via exit 2
-// (honored by Claude Code and Gemini CLI). Cursor/Codex hook protocols
+// (honored by Claude Code, Gemini CLI and Devin CLI). Cursor/Codex hook protocols
 // don't honor blocking exits, so they get a stderr warning — their commits
 // are still gated by the policy pre-commit hook, and new sessions are
 // refused server-side. Client-side enforcement is a guardrail, not a
@@ -624,7 +627,7 @@ export async function enforceBudgetLockout(
   }
   if (decision.block) {
     debugLog(hookName, 'BLOCKED by budget lockout', { reason: decision.reason });
-    process.stderr.write(decision.reason + '\n');
+    writeBlockReason(decision.reason, agentSlug, state.agentSlug);
     process.exit(2);
   }
   if (decision.warn) {
@@ -639,7 +642,7 @@ export async function enforceBudgetLockout(
 // for the full policy contract). Called from user-prompt-submit only:
 // blocking at prompt boundaries forces the restart without ever cutting an
 // in-flight turn. Same agent-capability gating as the budget lockout —
-// exit 2 is honored by Claude Code and Gemini; other agents get a stderr
+// exit 2 is honored by Claude Code, Gemini and Devin CLI; other agents get a stderr
 // warning and rely on the heartbeat notifications.
 export function enforceSessionDurationLimit(
   state: SessionState,
@@ -659,7 +662,7 @@ export function enforceSessionDurationLimit(
       maxDurationMinutes: cfg.maxDurationMinutes,
       sessionId: state.sessionId,
     });
-    process.stderr.write(message + '\n');
+    writeBlockReason(message, agentSlug, state.agentSlug);
     process.exit(2);
   }
   debugLog(hookName, 'SESSION_LIMITS max duration exceeded (agent cannot block)', {
@@ -724,6 +727,9 @@ export async function handleUserPromptSubmit(input: Record<string, any>, agentSl
     });
     return;
   }
+
+  // Code map: refresh mid-session (debounced per worktree, detached, no git here).
+  try { maybeSpawnCodeMapBuild(hookCwd); } catch { /* best-effort */ }
 
   // ── Find session state using concurrent-aware lookup ────────────────────────
   // Use native identity when available; legacy rotating session IDs are not lookup keys.
@@ -965,8 +971,13 @@ export async function handleUserPromptSubmit(input: Record<string, any>, agentSl
     let autoAgentConfig = loadAgentConfig();
     // Working root for git capture (worktree-aware); canonical for the
     // server payload — same split as the session-start path.
-    const repoPath = getWorkingGitRoot(hookCwd) || discoverGitRoot(hookCwd);
-    const canonicalRepoPath = repoPath ? getCanonicalRepoPath(repoPath) : repoPath;
+    const gitRepoPath = getWorkingGitRoot(hookCwd) || discoverGitRoot(hookCwd);
+    // OR-70 R8: same rule as session-start — a Mercurial repository or a
+    // Subversion working copy gets a session at its root; the Git-only steps
+    // below (notes sync, leftovers) are skipped for it.
+    const autoVcs = gitRepoPath ? null : findNonGitVcsRoot(hookCwd);
+    const repoPath = gitRepoPath || autoVcs?.root || null;
+    const canonicalRepoPath = gitRepoPath ? getCanonicalRepoPath(gitRepoPath) : repoPath;
     // Same repo-ignore gate as session-start: a first prompt with no prior state
     // (session-start skipped, or never fired) must NOT auto-create a session for
     // an ignored repo. Without this the ignore would leak — the prompt hook would
@@ -990,7 +1001,7 @@ export async function handleUserPromptSubmit(input: Record<string, any>, agentSl
       //
       // Throttled and time-boxed, so the common case is a stat() and the worst
       // case is a bounded stall rather than an unbounded one.
-      try {
+      if (!autoVcs) try {
         syncNotesForSessionStart(repoPath);
         // Memory written here earlier and still not on the remote: publish it now.
         try { publishLeftovers(repoPath); } catch { /* the next session start tries again */ }
@@ -1149,7 +1160,10 @@ export async function handleUserPromptSubmit(input: Record<string, any>, agentSl
         }
         // Get git remote URL for better repo matching on the server
         let repoUrl = '';
-        try {
+        if (autoVcs) {
+          // OR-70 R9: same remote as session-start for an hg clone / svn WC.
+          repoUrl = (await nonGitVcsRemoteUrl(autoVcs)) || '';
+        } else try {
           repoUrl = execFileSync('git', ['remote', 'get-url', 'origin'], { windowsHide: true, cwd: repoPath, encoding: 'utf-8' as const, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'] }).trim();
         } catch { /* no remote — that's fine */ }
         // Same recent-HEAD advertisement as the session-start path: auto-create
@@ -1384,6 +1398,7 @@ export async function handleUserPromptSubmit(input: Record<string, any>, agentSl
           // it null makes the next capture bind lastClosedTurnIndex + 1, which
           // is the turn that is actually starting.
           repoPath,
+          ...(autoVcs && { vcs: autoVcs.vcs }),
           lastCwd: hookCwd,
           canonicalRepoPath: canonicalRepoPath || undefined,
           // The session's baseline is where the CONVERSATION started. Re-set
@@ -2486,6 +2501,8 @@ export async function handleUserPromptSubmit(input: Record<string, any>, agentSl
       } else if (sessionJustAutoCreated && variantAllowsRepoContext()) {
         const repoContext = assembleRepoContext({
           brief: safeCtx(() => buildRepoBriefContext(repoPath)),
+          // repoPath may be the canonical root; the map is of the checkout the prompt came from.
+          codemap: safeCtx(() => buildCodeMapContext(hookCwd)),
           attribution: safeCtx(() => buildAttributionContext(repoPath)),
           memory: safeCtx(() => buildMemoryBriefContext(repoPath)) || safeCtx(() => buildMemoryContext(repoPath)),
           memoryPointer: safeCtx(() => buildMemoryPointerContext(repoPath)),
@@ -2631,18 +2648,8 @@ export function noteCheckoutContention(state: SessionState): boolean {
   try {
     const tree = currentSessionWorkTree(state) || state.repoPath || '';
     if (!tree) return false;
-    const peers = listActiveSessions(tree).map((p: any) => ({
-      sessionId: p.sessionId,
-      agentSlug: p.agentSlug,
-      repoPath: p.repoPath,
-      lastCwd: p.lastCwd,
-      status: p.status,
-      lastSeenMs: peerLastActivityMs(p, (() => {
-        try { return fs.statSync(p.__statePath).mtimeMs; } catch { return undefined; }
-      })()),
-      neverRanATurn: neverRanATurn(p),
-      idleSinceMs: peerIdleSinceMs(p),
-    }));
+    // Hook sessions and the Codex daemon's threads alike.
+    const peers = livePeers(tree, listActiveSessions(tree), state.sessionTag);
     const turnStart = typeof state.currentTurnStartedAt === 'number' ? state.currentTurnStartedAt : Date.now();
     // Rivals recorded earlier that are no longer live: gone as of this turn's
     // start, which this hook stamped just before calling us (the rival was

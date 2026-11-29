@@ -50,7 +50,7 @@ function splitLines(text: string): string[] {
 /** The file's content at a git revision, or null when it didn't exist there. */
 function readAtRev(workRoot: string, rev: string, file: string): string | null {
   try {
-    return execFileSync('git', ['show', `${rev}:${file}`], {
+    const out = execFileSync('git', ['show', `${rev}:${file}`], {
       cwd: workRoot,
       encoding: 'utf-8',
       windowsHide: true,
@@ -58,6 +58,8 @@ function readAtRev(workRoot: string, rev: string, file: string): string | null {
       maxBuffer: 16 * 1024 * 1024,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    // A directory prints its listing, which is not a file's content.
+    return out.startsWith(`tree ${rev}:${file}\n\n`) ? null : out;
   } catch {
     return null; // not in that tree — treat as "did not exist yet"
   }

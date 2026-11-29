@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { getGitRoot, getGitDir } from './session-state.js';
+import { isActionableTodo } from './todo-quality.js';
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -199,7 +200,8 @@ export function extractTodosFromPrompts(prompts: string[]): string[] {
       let match;
       while ((match = pattern.exec(prompt)) !== null) {
         const todo = match[1].trim();
-        if (todo.length > 5 && todo.length < 200 && !TODO_HEDGE.test(todo) && !TODO_REFERENCE.test(todo) && !todos.includes(todo)) {
+        if (todo.length > 5 && todo.length < 200 && !TODO_HEDGE.test(todo) && !TODO_REFERENCE.test(todo)
+          && isActionableTodo(todo) && !todos.includes(todo)) {
           todos.push(todo);
         }
       }

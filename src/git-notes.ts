@@ -21,14 +21,19 @@ import {
   buildAttributionRecordForCommit,
   lineClaimDecisionFor,
   preserveProvenLineClaims,
+  preserveRecordedPromptCount,
   type AttributionRecordSource,
 } from './attribution-note.js';
 import { cliVersion } from './cli-version.js';
 import { mergeSessionNoteOverRewrite } from './history-rewrite.js';
+import { gitRevisionDiffStats } from './revision-diff-stats.js';
+import { isGovernedRemote } from './rhodecode-governance.js';
+import { foldUnrelatedGovernedNotes, governedNotesPushCheck, governedNotesRefusalMessage } from './governed-notes.js';
 import { withNoteWriteLock, type NoteLease } from './note-write-lock.js';
 import { isPromptHash, provablePromptHash } from './prompt-hash.js';
 import { shouldIncludePromptText, shouldPushMemory } from './prompt-privacy.js';
-import { EDITS_TRUNCATED_MARKER, scrubNoteObject } from './note-scrub.js';
+import { EDITS_TRUNCATED_MARKER, governedLegacyOrigin, scrubNoteObject } from './note-scrub.js';
+export { GOVERNED_LEGACY_NOTE_KEYS, governedLegacyOrigin } from './note-scrub.js';
 
 function redact(text: string): string {
   return redactSecrets(text || '').redacted;
@@ -204,8 +209,14 @@ function sanitizeMarkersForNote(markers: OriginMarkers | undefined): OriginMarke
 // blame work — model, agent, files, counts, line stats, tree/commit
 // pointers, the code edits themselves, originUrl and provable prompt hashes —
 // always travels.
-export function buildNotePayload(data: GitNoteData, includePromptText: boolean): string {
-  return JSON.stringify(buildNoteObject(data, includePromptText), null, 2);
+export function buildNotePayload(data: GitNoteData, includePromptText: boolean, opts: { governed?: boolean } = {}): string {
+  const note = buildNoteObject(data, includePromptText);
+  return JSON.stringify(opts.governed ? governedLegacyNote(note) : note, null, 2);
+}
+
+/** OR-108 (D3): a note for a RhodeCode-governed repository (note-scrub.ts GOVERNED_LEGACY_NOTE_KEYS). */
+export function governedLegacyNote(note: { origin: Record<string, unknown> }): { origin: Record<string, unknown> } {
+  return { origin: governedLegacyOrigin(note.origin) };
 }
 
 /**
@@ -640,6 +651,10 @@ export function foldStagedNotes(repoPath: string): boolean {
     try {
       if (!beforeSha) {
         execFileSync('git', ['update-ref', live, from], execOpts);
+        changed = true;
+      } else if (live === 'refs/notes/origin' && foldUnrelatedGovernedNotes(repoPath, 'origin', from) === 'folded') {
+        // OR-108 (D5): the governed remote's notes were replaced by a scrubbed
+        // parentless commit; a notes merge would drag our old history back.
         changed = true;
       } else {
         execFileSync('git', ['notes', `--ref=${live}`, 'merge', '-s', 'ours', from], execOpts);
@@ -1198,6 +1213,14 @@ export function publishAttributionNotes(
     if (named.kind === 'not-started' || named.kind === 'timeout') return outOfTime(named, 'resolving the remote');
     if (named.kind === 'failed' && !looksLikeRemoteUrl(remote)) return { status: 'no-remote', remote };
 
+    // OR-108 (D5): a governed remote never receives a notes history that
+    // still holds prompts or edits; `origin notes scrub` cleans it first.
+    if (!opts.exec) {
+      const check = governedNotesPushCheck(repoPath, remote);
+      if (check.status === 'dirty') return failed(governedNotesRefusalMessage(remote, check.dirty));
+      if (check.status === 'unreadable') return failed(`governed notes check failed: ${check.reason}`);
+    }
+
     let merged = false;
     let lastError = '';
     const maxAttempts = normalizeMaxAttempts(opts.maxAttempts);
@@ -1242,6 +1265,10 @@ export function publishAttributionNotes(
         if (probe.kind === 'not-started' || probe.kind === 'timeout') return outOfTime(probe, 'checking the git identity');
         hasIdentity = probe.kind === 'ok';
         recordGitIdentity(repoPath, hasIdentity);
+      }
+      if (!opts.exec && foldUnrelatedGovernedNotes(repoPath, remote, staging) === 'folded') {
+        merged = true;
+        continue;
       }
       const merge = run(['notes', `--ref=${live}`, 'merge', '-s', 'ours', staging], PUBLISH_COMMAND_TIMEOUT_MS,
         { ...process.env, ...identityEnvFor(hasIdentity) });
@@ -1310,6 +1337,8 @@ export interface PrePushPublishResult {
   /** This run found the remote refusing every notes ref and remembered it. */
   notesRefusedRecorded: boolean;
   deadlineExceeded: boolean;
+  /** OR-108: refs/notes/origin was held back from a governed remote (history not proven clean). */
+  governedNotesWithheld?: boolean;
 }
 
 export interface PrePushPublishOptions {
@@ -1479,9 +1508,21 @@ export function publishPrePushRefs(
       return merge.kind === 'ok';
     };
     const includeMemory = opts.includeMemory ?? memoryReadyToLeave(repoPath);
+    // OR-108 (D5): refs/notes/origin goes to a governed remote only with a
+    // history proven free of prompts and edits.
+    const governedCheck = opts.exec
+      ? { status: 'not-governed' as const }
+      : governedNotesPushCheck(repoPath, remote, undefined, { deadline, now });
+    if (governedCheck.status === 'dirty' || governedCheck.status === 'unreadable') {
+      result.governedNotesWithheld = true;
+      console.error(`\n  ${governedCheck.status === 'dirty'
+        ? governedNotesRefusalMessage(remote, governedCheck.dirty)
+        : `Origin: refs/notes/origin was not pushed to ${remote}: its history could not be checked (${governedCheck.reason}).`}\n`);
+    }
     const candidates: PrePushRef[] = [
-      { ref: 'refs/notes/origin', staging: STAGED_NOTES.attribution.staging,
-        reconcile: () => notesMerge('refs/notes/origin', STAGED_NOTES.attribution.staging) },
+      ...(result.governedNotesWithheld ? [] : [{ ref: 'refs/notes/origin', staging: STAGED_NOTES.attribution.staging,
+        reconcile: () => (!opts.exec && foldUnrelatedGovernedNotes(repoPath, remote, STAGED_NOTES.attribution.staging) === 'folded')
+          || notesMerge('refs/notes/origin', STAGED_NOTES.attribution.staging) }]),
       ...(includeMemory ? MEMORY_NOTES_REFS.map(({ local, staging }): PrePushRef => ({
         ref: local, staging,
         reconcile: () => (local.endsWith('origin-memory')
@@ -1615,30 +1656,37 @@ export function writeGitNotes(
     encoding: 'utf-8' as const,
   };
 
-  const includePromptText = shouldIncludePromptText(repoPath);
+  // OR-108 (D3): a RhodeCode-governed repository gets the allow-listed legacy
+  // keys only — no prompts, edits or sealed text, whatever was opted into.
+  const governed = isGovernedRemote(repoPath);
+  const includePromptText = !governed && shouldIncludePromptText(repoPath);
   // Sealed prompts (note-seal.ts): with the repo's opt-in and a cached key,
   // the prompt text rides encrypted. A clear-text opt-in in the same
   // .origin.json wins — sealing a note that already carries the text would be
   // pointless; a machine-wide one does not apply to a sealing repo
   // (shouldIncludePromptText).
   // No key → a metadata-only note, never clear text.
-  const sealKey = includePromptText ? null : cachedWriteKey(repoPath);
+  const sealKey = includePromptText || governed ? null : cachedWriteKey(repoPath);
   const sealed = (legacy: { origin: Record<string, unknown> }, d: GitNoteData) =>
-    sealKey ? withSealedPrompts(legacy, d, sealKey) : legacy;
+    governed ? governedLegacyNote(legacy) : sealKey ? withSealedPrompts(legacy, d, sealKey) : legacy;
   const sharedLegacy = data.markersForCommit ? null : sealed(buildNoteObject(data, includePromptText), data);
   const producerVersion = cliVersion();
   // One budget for the whole call: a held lock costs it once, not once per commit.
   const lockDeadline = opts.lockWaitMs === undefined ? null : Date.now() + opts.lockWaitMs;
-  for (const rawSha of commitShas) {
+  // OR-108 (D2): each commit's own line counts for `revision.diff_stats`.
+  const fullShas = commitShas.map((raw) => fullCommitSha(repoPath, raw));
+  const attribution: AttributionRecordSource | undefined = data.attribution
+    ? { ...data.attribution, diffStatsBySha: { ...gitRevisionDiffStats(repoPath, fullShas), ...data.attribution.diffStatsBySha } }
+    : undefined;
+  for (const sha of fullShas) {
     // One canonical record per annotated commit: the record names its
     // revision, so it is built for this sha and never shared with the others.
-    const sha = fullCommitSha(repoPath, rawSha);
     // A session's markers are not every commit's (committed-markers.ts): with
     // a per-commit lookup, a commit it has nothing for gets none.
     const forCommit = { ...data, markers: data.markersForCommit ? data.markersForCommit(sha) : data.markers };
     const legacy = sharedLegacy || sealed(buildNoteObject(forCommit, includePromptText), forCommit);
     const { payload: notePayload, reason } = buildNoteEnvelopeForCommit(
-      legacy, sha, data.attribution, { recordedAt: new Date(), producerVersion },
+      legacy, sha, attribution, { recordedAt: new Date(), producerVersion },
     );
     if (reason && data.attribution) {
       // The legacy note is still written; only the v1 record is left out.
@@ -1669,9 +1717,11 @@ export function writeGitNotes(
         // must not turn its proven lines back into a commit claim. One that
         // re-checked and failed (`degraded`) is the commit's answer now.
         const rewritten = mergeSessionNoteOverRewrite(existing, notePayload, sha, { recordedAt: new Date(), producerVersion }, readSourceNote);
-        const merged = lineClaimDecisionFor(data.attribution?.lineClaims, sha).status === 'not_evaluated'
+        const withLines = lineClaimDecisionFor(data.attribution?.lineClaims, sha).status === 'not_evaluated'
           ? preserveProvenLineClaims(existing, rewritten, sha)
           : rewritten;
+        // A commit's prompt_count is its first write's (OR-108, D2).
+        const merged = preserveRecordedPromptCount(existing, withLines, sha);
         // Our lease may have run out while we read: then a newer holder may
         // be merging, and our -f would drop its write. Write nothing.
         if (!lease.holds(NOTE_WRITE_TIMEOUT_MS)) return false;

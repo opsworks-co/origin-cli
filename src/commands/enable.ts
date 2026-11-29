@@ -420,6 +420,12 @@ function cursorHookEvents(): Record<string, any[]> {
     // re-scans the working tree against the per-prompt shadow and updates
     // the current prompt's mapping in place.
     afterFileEdit: [{ command: originCmd('origin hooks cursor after-file-edit') }],
+    // The code map's answer when the agent searches for a code name. Hint
+    // only: it records nothing, so Cursor's capture stays edit-based. The
+    // matcher keeps Cursor from starting `origin` for every Read/Write. Cursor
+    // shows a preToolUse hook's `additional_context` to the agent; it drops
+    // `agent_message` on an allowed call (checked with cursor-agent, 2026-11-25).
+    preToolUse: [{ command: originCmd('origin hooks cursor code-map-hint'), matcher: 'Shell|Grep' }],
   };
 }
 
@@ -456,7 +462,53 @@ function devinHookEvents(): Record<string, any[]> {
     Stop: [dv('stop')],
     UserPromptSubmit: [dv('user-prompt-submit')],
     SessionEnd: [dv('session-end')],
+    // The code map's answer when Devin searches for a code name. Devin puts a
+    // PostToolUse hook's hookSpecificOutput.additionalContext in front of the
+    // agent and shows it nothing a PreToolUse returns (checked with devin
+    // 3000.2.17, 2026-11-25). Hint only; `exec` is its shell, `grep` its search.
+    PostToolUse: [{ matcher: 'exec|grep', hooks: [{ type: 'command', command: originCmd('origin hooks devin code-map-hint') }] }],
   };
+}
+
+/**
+ * Where Devin CLI reads USER-level hooks: the "hooks" key of its user config.
+ * It does not read ~/.devin/hooks.v1.json (that name is project-level only),
+ * which is where Origin used to install them — so no Origin hook ever fired
+ * for a globally enabled Devin (checked with devin 3000.2.17, 2026-11-25).
+ */
+export function devinUserConfigPath(home: string): string {
+  if (isWindows()) {
+    const appData = home === os.homedir() && process.env.APPDATA ? process.env.APPDATA : path.join(home, 'AppData', 'Roaming');
+    return path.join(appData, 'devin', 'config.json');
+  }
+  return path.join(home, '.config', 'devin', 'config.json');
+}
+
+/** The old global location, which Devin never read. */
+function legacyDevinUserHooksPath(home: string): string {
+  return path.join(home, '.devin', 'hooks.v1.json');
+}
+
+/**
+ * Take Origin's entries out of a Devin hooks.v1.json, keeping the user's own.
+ * Deletes the file when nothing else is left in it.
+ */
+export function stripOriginDevinHooks(file: string): void {
+  let doc: any;
+  try { doc = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch { return; }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return;
+  let changed = false;
+  for (const key of Object.keys(doc)) {
+    if (!Array.isArray(doc[key])) continue;
+    const kept = doc[key].filter((h: any) => !isOriginHookCommand(h?.hooks?.[0]?.command || h?.command));
+    if (kept.length === doc[key].length) continue;
+    changed = true;
+    if (kept.length) doc[key] = kept; else delete doc[key];
+  }
+  if (!changed) return;
+  backupExistingHooks(file);
+  if (Object.keys(doc).length === 0) fs.rmSync(file, { force: true });
+  else fs.writeFileSync(file, JSON.stringify(doc, null, 2) + '\n');
 }
 
 function cascadeHookEvents(): Record<string, any[]> {
@@ -507,8 +559,10 @@ function codexHookEvents(): Record<string, any[]> {
   };
 }
 
-// agy ONLY fires three hook events — Stop, PreToolUse, PostToolUse (verified
-// against the binary; SessionStart/UserPromptSubmit/SessionEnd do not exist).
+// Capture runs on three agy hook events — Stop, PreToolUse, PostToolUse
+// (verified against the binary; SessionStart/UserPromptSubmit/SessionEnd do
+// not exist). PreInvocation, listed in agy's embedded hook docs and accepted
+// by agy 1.5.9, only delivers the code map hint.
 // PostToolUse drives in-session capture (it carries conversationId +
 // transcriptPath); Stop finalizes; PreToolUse must return a decision so it
 // never blocks the agent.
@@ -528,6 +582,10 @@ function antigravityHookGroup(): Record<string, any> {
     PostToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: originCmd('origin hooks antigravity post-tool-use') }] }],
     Stop: [{ type: 'command', command: originCmd('origin hooks antigravity stop') }],
     PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: originCmd('origin hooks antigravity pre-tool-use') }] }],
+    // Fires before each model step. Delivers the code map answer PreToolUse
+    // queued for a search, as an ephemeralMessage: the one hook output a real
+    // agy run (1.5.9) showed reaching the agent. Flat, like Stop.
+    PreInvocation: [{ type: 'command', command: originCmd('origin hooks antigravity pre-invocation') }],
   };
 }
 
@@ -551,6 +609,12 @@ function copilotHookDocument(): Record<string, any> {
       userPromptSubmitted: hook('user-prompt-submit'),
       agentStop: hook('stop'),
       sessionEnd: hook('session-end'),
+      // The code map's answer when Copilot searches for a code name. Hint only.
+      // Copilot puts a preToolUse hook's top-level `additionalContext` in front
+      // of the agent (permissionDecisionReason, hookSpecificOutput and
+      // systemMessage never arrive), and honours `matcher`, so other tools never
+      // start `origin` (checked with copilot 1.0.98, 2026-11-25).
+      preToolUse: [{ ...hook('code-map-hint')[0], matcher: 'bash|grep' }],
     },
   };
 }
@@ -565,8 +629,17 @@ export interface HookConfigSpec {
   filePath: (basePath: string) => string;
   /** Display path, `~`-relative for a global install. */
   label: (basePath: string) => string;
-  /** Key path to Origin's region inside the parsed JSON (`[]` = document root). */
-  at: string[];
+  /**
+   * Key path to Origin's region inside the parsed JSON (`[]` = document root),
+   * or a function of the install base when the global and repo files differ.
+   */
+  at: string[] | ((basePath: string) => string[]);
+  /**
+   * A file this agent's hooks USED to be installed in and that it no longer
+   * reads. Origin entries found only there read as stale, so a repair moves
+   * them; `afterRepair` then sweeps them out of the old file.
+   */
+  legacyFilePath?: (basePath: string) => string | null;
   /**
    * `events` — `at` holds an event→entries map Origin SHARES with the user's
    *   own hooks; only entries carrying an Origin command belong to us.
@@ -615,12 +688,16 @@ export const HOOK_CONFIG_SPECS: HookConfigSpec[] = [
     expected: geminiHookEvents,
   },
   {
+    // Global: the "hooks" key of Devin's user config. A repo: .devin/hooks.v1.json,
+    // whose whole document is the hooks map. See devinUserConfigPath.
     agent: 'devin',
-    filePath: (b) => path.join(b, '.devin', 'hooks.v1.json'),
-    label: (b) => (isGlobalBase(b) ? '~/.devin/hooks.v1.json' : '.devin/hooks.v1.json'),
-    at: [],
+    filePath: (b) => (isGlobalBase(b) ? devinUserConfigPath(b) : path.join(b, '.devin', 'hooks.v1.json')),
+    label: (b) => (isGlobalBase(b) ? (isWindows() ? '%APPDATA%\\devin\\config.json' : '~/.config/devin/config.json') : '.devin/hooks.v1.json'),
+    at: (b) => (isGlobalBase(b) ? ['hooks'] : []),
     mode: 'events',
     expected: devinHookEvents,
+    legacyFilePath: (b) => (isGlobalBase(b) ? legacyDevinUserHooksPath(b) : null),
+    afterRepair: (b) => { if (isGlobalBase(b)) stripOriginDevinHooks(legacyDevinUserHooksPath(b)); },
   },
   {
     // Transition shim for the ex-Windsurf desktop GUI — see
@@ -923,18 +1000,22 @@ export function installGeminiHooks(gitRoot: string): void {
 // context injection targets at hook time.)
 
 export function installDevinHooks(gitRoot: string): void {
-  const devinDir = path.join(gitRoot, '.devin');
-  const hooksPath = path.join(devinDir, 'hooks.v1.json');
+  // A global install goes in the "hooks" key of Devin's user config — the
+  // only user-level place Devin CLI reads — and the old ~/.devin/hooks.v1.json
+  // entries (never read) are swept out. A repo install stays in the repo's
+  // .devin/hooks.v1.json, which Devin does read.
+  const isGlobal = gitRoot === os.homedir();
+  const hooksPath = isGlobal ? devinUserConfigPath(gitRoot) : path.join(gitRoot, '.devin', 'hooks.v1.json');
+  fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
 
-  if (!fs.existsSync(devinDir)) {
-    fs.mkdirSync(devinDir, { recursive: true });
-  }
-
-  let config: Record<string, any> = {};
+  let doc: Record<string, any> = {};
   if (fs.existsSync(hooksPath)) {
     backupExistingHooks(hooksPath);
-    try { config = JSON.parse(fs.readFileSync(hooksPath, 'utf-8')); } catch { config = {}; }
+    try { doc = JSON.parse(fs.readFileSync(hooksPath, 'utf-8')); } catch { doc = {}; }
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) doc = {};
   }
+  if (isGlobal && (!doc.hooks || typeof doc.hooks !== 'object' || Array.isArray(doc.hooks))) doc.hooks = {};
+  const config: Record<string, any> = isGlobal ? doc.hooks : doc;
 
   const hooks = devinHookEvents();
 
@@ -946,8 +1027,11 @@ export function installDevinHooks(gitRoot: string): void {
     config[eventType].push(...entries);
   }
 
-  fs.writeFileSync(hooksPath, JSON.stringify(config, null, 2) + '\n');
-  const devinLabel = gitRoot === os.homedir() ? `~/.devin/hooks.v1.json` : `.devin/hooks.v1.json`;
+  fs.writeFileSync(hooksPath, JSON.stringify(doc, null, 2) + '\n');
+  if (isGlobal) stripOriginDevinHooks(legacyDevinUserHooksPath(gitRoot));
+  const devinLabel = isGlobal
+    ? (isWindows() ? '%APPDATA%\\devin\\config.json' : '~/.config/devin/config.json')
+    : '.devin/hooks.v1.json';
   console.log(chalk.green(`  ✓ Hooks installed in ${devinLabel}`));
 
   // Transition: the Devin/Windsurf DESKTOP GUI still runs Cascade, which reads

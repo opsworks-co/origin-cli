@@ -1,9 +1,13 @@
 import crypto from 'crypto';
 import { gitDetailed, gitIdentityEnv } from '../utils/exec.js';
 import { redactRemoteCredentials } from '../git-notes.js';
+import { isGovernedRemote, resolveRemoteUrl } from '../rhodecode-governance.js';
+import { markGovernedNotesClean } from '../governed-notes.js';
 import {
   PROMPT_CARRIERS,
+  governedScrubNoteBody,
   scrubNoteBody,
+  verifyGovernedScrub,
   serializeScrubbedNote,
   verifyScrubbedNote,
   type NoteBlockReason,
@@ -62,7 +66,16 @@ export interface ScrubNotesOptions {
   remote?: string;
   /** See ScrubOptions.dropUnprovableEdits: lossy, explicit opt-in only. */
   dropUnprovableEdits?: boolean;
+  /**
+   * OR-108 (`origin notes scrub`): filter every note to the RhodeCode-governed
+   * allow-list (note-scrub.ts GOVERNED_LEGACY_NOTE_KEYS) instead of removing
+   * only the prompt-text carriers, and keep the old tip on a local backup ref.
+   */
+  governed?: boolean;
 }
+
+/** Local-only backups of a governed scrub: outside refs/notes/, so no notes refspec or glob ever carries them. */
+export const BACKUP_REF_PREFIX = 'refs/origin-scrub/backup-';
 
 export interface ScrubNotesDeps {
   cwd?: string;
@@ -84,6 +97,10 @@ export interface ScrubReport {
   /** Whole editsJson values deleted under --drop-unprovable-edits. */
   editsJsonDropped: number;
   dropUnprovableEdits: boolean;
+  /** OR-108: the governed allow-list mode, the legacy keys it dropped, and the backup ref. */
+  governed?: boolean;
+  governedKeys?: Record<string, number>;
+  backupRef?: string;
   historyCommits: number;
   /** Earlier note versions in the ref's history that are not provably clean. */
   historyDirty: number;
@@ -134,7 +151,7 @@ function strictUtf8(bytes: Buffer): string | null {
   try { return UTF8.decode(bytes); } catch { return null; }
 }
 
-function readBlobs(git: GitRunner, shas: string[]): Map<string, string | null> {
+export function readBlobs(git: GitRunner, shas: string[]): Map<string, string | null> {
   const out = new Map<string, string | null>();
   for (let start = 0; start < shas.length; start += READ_BATCH) {
     const chunk = shas.slice(start, start + READ_BATCH);
@@ -158,7 +175,7 @@ function readBlobs(git: GitRunner, shas: string[]): Map<string, string | null> {
 }
 
 // Each object's type from `git cat-file --batch-check`; null when missing.
-function objectTypes(git: GitRunner, shas: string[]): Map<string, string | null> {
+export function objectTypes(git: GitRunner, shas: string[]): Map<string, string | null> {
   const out = new Map<string, string | null>();
   for (let start = 0; start < shas.length; start += TYPE_BATCH) {
     const chunk = shas.slice(start, start + TYPE_BATCH);
@@ -230,11 +247,16 @@ function remoteNotesTip(git: GitRunner, remote: string): string | null {
 interface ScanResult {
   entries: TreeEntry[];
   rewrites: Map<string, { before: unknown; body: string }>;
-  report: Pick<ScrubReport, 'notes' | 'toRewrite' | 'clean' | 'blocked' | 'carriers' | 'editsJsonDropped' | 'historyCommits' | 'historyDirty'>;
+  report: Pick<ScrubReport, 'notes' | 'toRewrite' | 'clean' | 'blocked' | 'carriers' | 'editsJsonDropped' | 'historyCommits' | 'historyDirty' | 'governedKeys'>;
   tipHasParents: boolean;
 }
 
-function scan(git: GitRunner, tip: string, scrubOpts: ScrubOptions): ScanResult {
+type ScanOptions = ScrubOptions & { governed?: boolean };
+const scrubFor = (o: ScanOptions) => (body: string) => (o.governed ? governedScrubNoteBody(body) : scrubNoteBody(body, o));
+
+function scan(git: GitRunner, tip: string, scrubOpts: ScanOptions): ScanResult {
+  const scrubBody = scrubFor(scrubOpts);
+  const governedKeys: Record<string, number> = {};
   const entries = lsTree(git, tip);
   const blocked: BlockedNote[] = [];
   const carriers: Partial<Record<PromptCarrier, number>> = {};
@@ -258,13 +280,14 @@ function scan(git: GitRunner, tip: string, scrubOpts: ScrubOptions): ScanResult 
     const target = noteTarget(e.path)!;
     const body = bodies.get(e.sha);
     if (body == null) { blocked.push({ commit: target, reason: 'unreadable', field: 'note object' }); continue; }
-    const result = scrubNoteBody(body, scrubOpts);
+    const result = scrubBody(body);
     if (result.status === 'clean') { clean++; continue; }
     if (result.status === 'blocked') { blocked.push({ commit: target, reason: result.reason, field: result.field }); continue; }
     for (const [carrier, n] of Object.entries(result.removed)) {
       carriers[carrier as PromptCarrier] = (carriers[carrier as PromptCarrier] ?? 0) + (n ?? 0);
     }
     editsJsonDropped += result.droppedEditsJson;
+    for (const k of ((result as { droppedKeys?: string[] }).droppedKeys ?? [])) governedKeys[k] = (governedKeys[k] ?? 0) + 1;
     rewrites.set(e.path, { before: result.parsed, body: serializeScrubbedNote(result.scrubbed) });
   }
 
@@ -289,7 +312,7 @@ function scan(git: GitRunner, tip: string, scrubOpts: ScrubOptions): ScanResult 
     else if (type === 'blob' && !current.has(sha)) earlier.push(sha);
   }
   for (const body of readBlobs(git, earlier).values()) {
-    if (body == null || scrubNoteBody(body).status !== 'clean') historyDirty++;
+    if (body == null || scrubBody(body).status !== 'clean') historyDirty++;
   }
 
   const parents = git(['rev-list', '--parents', '-n', '1', tip]);
@@ -298,7 +321,10 @@ function scan(git: GitRunner, tip: string, scrubOpts: ScrubOptions): ScanResult 
     entries,
     rewrites,
     tipHasParents: parents.stdout.trim().split(/\s+/).length > 1,
-    report: { notes: noteEntries.length, toRewrite: rewrites.size, clean, blocked, carriers, editsJsonDropped, historyCommits, historyDirty },
+    report: {
+      notes: noteEntries.length, toRewrite: rewrites.size, clean, blocked, carriers, editsJsonDropped, historyCommits, historyDirty,
+      ...(scrubOpts.governed && { governedKeys }),
+    },
   };
 }
 
@@ -333,7 +359,7 @@ function buildCandidate(git: GitRunner, cwd: string, s: ScanResult, oldTip: stri
 // moves: same notes on the same commits, untouched notes byte-identical,
 // rewritten notes equal to their source minus prompt carriers (and minus a
 // whole editsJson only where the option allows it and the source proves it).
-function verifyCandidate(git: GitRunner, s: ScanResult, candidate: string, scrubOpts: ScrubOptions): void {
+function verifyCandidate(git: GitRunner, s: ScanResult, candidate: string, scrubOpts: ScanOptions): void {
   const parents = git(['rev-list', '--parents', '-n', '1', candidate]);
   if (parents.status !== 0 || parents.stdout.trim().split(/\s+/).length !== 1) {
     throw new ScrubAbort('verification failed: the rewritten notes commit has parents');
@@ -355,7 +381,9 @@ function verifyCandidate(git: GitRunner, s: ScanResult, candidate: string, scrub
     const body = bodies.get(e.sha);
     let parsed: unknown;
     try { parsed = body == null ? undefined : JSON.parse(body); } catch { parsed = undefined; }
-    const problem = parsed === undefined ? 'rewritten note is not JSON' : verifyScrubbedNote(rewrite.before, parsed, scrubOpts);
+    const problem = parsed === undefined
+      ? 'rewritten note is not JSON'
+      : scrubOpts.governed ? verifyGovernedScrub(rewrite.before, parsed) : verifyScrubbedNote(rewrite.before, parsed, scrubOpts);
     if (problem) throw new ScrubAbort(`verification failed on ${noteTarget(e.path)}: ${problem}`);
   }
 }
@@ -368,8 +396,14 @@ function printReport(r: ScrubReport, exitCode: number): void {
   console.log(`Origin notes scrub: ${NOTES_REF}${r.mode === 'dry-run' ? ' (dry run — nothing written)' : ''}`);
   console.log(`  ref tip:   ${r.oldTip ?? '(none)'}`);
   console.log(`  notes:     ${r.notes} (${r.clean} already clean, ${r.toRewrite} to rewrite, ${r.blocked.length} blocked)`);
-  const carriers = PROMPT_CARRIERS.filter((c) => r.carriers[c]).map((c) => `${c} ×${r.carriers[c]}`);
-  console.log(`  carriers:  ${carriers.length ? carriers.join(', ') : 'none'}`);
+  if (r.governed) {
+    const keys = Object.entries(r.governedKeys ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, n]) => `${k} ×${n}`);
+    console.log('  mode:      RhodeCode-governed (legacy note keeps the allow-listed metadata only)');
+    console.log(`  dropped:   ${keys.length ? keys.join(', ') : 'none'}`);
+  } else {
+    const carriers = PROMPT_CARRIERS.filter((c) => r.carriers[c]).map((c) => `${c} ×${r.carriers[c]}`);
+    console.log(`  carriers:  ${carriers.length ? carriers.join(', ') : 'none'}`);
+  }
   if (r.dropUnprovableEdits || r.editsJsonDropped) {
     console.log(`  editsJson dropped: ${r.editsJsonDropped} (truncated payloads containing prompt text)`);
   }
@@ -382,6 +416,10 @@ function printReport(r: ScrubReport, exitCode: number): void {
     if (r.blocked.length > BLOCKED_LINES_MAX) console.log(`    … ${r.blocked.length - BLOCKED_LINES_MAX} more`);
   }
   if (r.newTip) console.log(`  new tip:   ${r.newTip}`);
+  if (r.backupRef) {
+    console.log(`  backup:    ${r.backupRef} (local only; Origin never pushes it, but git push --mirror would — `
+      + `delete it after verifying: git update-ref -d ${r.backupRef})`);
+  }
   console.log(`  remote:    ${r.remote}`);
   (exitCode === 0 ? console.log : console.error)(`  result:    ${r.outcome}`);
 }
@@ -397,9 +435,17 @@ export function runScrubNotes(opts: ScrubNotesOptions, deps: ScrubNotesDeps = {}
   const remoteGit = deps.git ?? defaultRunner(cwd);
   const mode: ScrubReport['mode'] = opts.dryRun ? 'dry-run' : opts.push ? 'push' : 'local';
   const remote = opts.remote ?? 'origin';
+  // OR-108 (R1): a governed destination gets the governed allow-list whatever
+  // the caller asked for — `origin scrub-notes --push` to RhodeCode must not
+  // leave edits, files or authors on the server. A push is judged by its
+  // remote; a local rewrite by every remote of the repo.
+  const governed = !!opts.governed || (mode === 'push'
+    ? isGovernedRemote(cwd, resolveRemoteUrl(cwd, remote))
+    : isGovernedRemote(cwd));
   const report: ScrubReport = {
     mode, oldTip: null, newTip: null, notes: 0, toRewrite: 0, clean: 0, blocked: [], carriers: {},
     editsJsonDropped: 0, dropUnprovableEdits: !!opts.dropUnprovableEdits, historyCommits: 0, historyDirty: 0,
+    ...(governed && { governed: true }),
     remote: mode === 'push' ? remote : mode === 'dry-run' ? 'not contacted (dry run)' : 'not contacted (local only)',
     outcome: '',
   };
@@ -413,7 +459,7 @@ export function runScrubNotes(opts: ScrubNotesOptions, deps: ScrubNotesDeps = {}
   const lazy = lazyFetchEnv(remoteGit);
   if ('error' in lazy) return done(`${lazy.error}. ${NOTES_REF} was not read or changed`, 1);
   const git: GitRunner = (args, o = {}) => remoteGit(args, { ...o, env: { ...lazy.env, ...o.env } });
-  const scrubOpts: ScrubOptions = { dropUnprovableEdits: !!opts.dropUnprovableEdits };
+  const scrubOpts: ScanOptions = { dropUnprovableEdits: !!opts.dropUnprovableEdits, governed };
 
   const candidateRef = `${CANDIDATE_REF_PREFIX}${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   let candidateStarted = false;
@@ -433,7 +479,7 @@ export function runScrubNotes(opts: ScrubNotesOptions, deps: ScrubNotesDeps = {}
           ? `this clone's ref was already scrubbed locally from ${remote}'s tip, so it no longer matches it. `
           : '';
         return done(`${remote}'s ${NOTES_REF} (${remoteTip.slice(0, 12)}) is not the local one (${oldTip.slice(0, 12)}); `
-          + `nothing was changed. ${why}Run the scrub with --push from a fresh clone that fetched ${remote}'s ${NOTES_REF} `
+          + `nothing was changed. ${why}Run ${governed ? 'origin notes scrub --push' : 'the scrub with --push'} from a fresh clone that fetched ${remote}'s ${NOTES_REF} `
           + '(see "Removing prompt text from older notes" in DOCS.md)', 1);
       }
       report.remote = `${remote} at ${remoteTip.slice(0, 12)} (matches local)`;
@@ -479,11 +525,18 @@ export function runScrubNotes(opts: ScrubNotesOptions, deps: ScrubNotesDeps = {}
       throw new ScrubAbort(`${NOTES_REF} changed while the scrub ran (another writer); run --dry-run again`);
     }
     report.newTip = candidate;
+    if (governed) {
+      // The old history (with the prompts) stays reachable only from here and
+      // the reflog — a ref no Origin refspec or `refs/notes/*` glob matches.
+      const backup = `${BACKUP_REF_PREFIX}${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '')}-${oldTip.slice(0, 12)}`;
+      if (git(['update-ref', '-m', 'origin notes scrub backup', backup, oldTip]).status === 0) report.backupRef = backup;
+    }
     const undo = `Undo locally (restores the prompt text): git update-ref ${NOTES_REF} ${oldTip} ${candidate}`;
 
     if (mode === 'local') {
+      const pushCmd = governed ? 'origin notes scrub --push' : 'origin scrub-notes --push';
       return done(`rewrote ${what} locally. Remotes still serve the old notes, and this clone's ref no longer matches `
-        + 'theirs, so --push from here will refuse. To replace a remote\'s ref, run origin scrub-notes --push from a fresh '
+        + `theirs, so --push from here will refuse. To replace a remote's ref, run ${pushCmd} from a fresh `
         + `clone of it (see "Removing prompt text from older notes" in DOCS.md). ${undo}`, 0);
     }
 
@@ -523,5 +576,56 @@ export function runScrubNotes(opts: ScrubNotesOptions, deps: ScrubNotesDeps = {}
 export async function scrubNotesCommand(opts: ScrubNotesOptions, deps: ScrubNotesDeps = {}): Promise<void> {
   const { report, exitCode } = runScrubNotes(opts, deps);
   printReport(report, exitCode);
+  if (exitCode !== 0) process.exitCode = exitCode;
+}
+
+// ─── origin notes scrub (OR-108, D5) ──────────────────────────────────────
+//
+//   origin notes scrub [--remote <name>] [--dry-run | --push]
+//
+// For a RhodeCode-governed remote (default `origin`): rewrite the local
+// refs/notes/origin into ONE new parentless commit whose every note is filtered
+// to the governed allow-list (attribution_record kept as it is). The old tip
+// stays on a local backup ref (refs/origin-scrub/backup-*, never pushed) and in
+// the reflog. Without --push nothing is pushed; --push replaces the remote's
+// ref with the same lease-protected push as `origin scrub-notes --push`, from
+// a fresh clone whose tip matches the remote's.
+
+export interface NotesScrubOptions { remote?: string; dryRun?: boolean; push?: boolean }
+
+export function runNotesScrub(
+  opts: NotesScrubOptions,
+  deps: ScrubNotesDeps = {},
+): { report: ScrubReport | null; exitCode: number; message?: string } {
+  const cwd = deps.cwd ?? process.cwd();
+  const remote = opts.remote ?? 'origin';
+  // An explicit or pushed-to remote is judged alone; otherwise the repo is
+  // governed when any of its remotes is (R2).
+  const governed = opts.remote !== undefined || opts.push
+    ? isGovernedRemote(cwd, resolveRemoteUrl(cwd, remote))
+    : isGovernedRemote(cwd);
+  if (!governed) {
+    return {
+      report: null,
+      exitCode: 1,
+      message: `${opts.remote !== undefined || opts.push ? `"${remote}" is not` : 'no remote of this repository is'} a RhodeCode-governed remote for this machine (no governed host matches it, and .origin.json `
+        + 'has no "rhodecodeGoverned": true). Nothing was changed. To remove only prompt text, use origin scrub-notes',
+    };
+  }
+  const { report, exitCode } = runScrubNotes({
+    dryRun: opts.dryRun, push: opts.push, ...(opts.push && { remote }), governed: true,
+  }, deps);
+  if (exitCode === 0 && !opts.dryRun) {
+    const tip = report.newTip ?? report.oldTip;
+    // Proven clean just now: the next pre-push need not walk this history again.
+    if (tip && report.blocked.length === 0) markGovernedNotesClean(cwd, tip);
+  }
+  return { report, exitCode };
+}
+
+export async function notesScrubCommand(opts: NotesScrubOptions, deps: ScrubNotesDeps = {}): Promise<void> {
+  const { report, exitCode, message } = runNotesScrub(opts, deps);
+  if (report) printReport(report, exitCode);
+  else if (message) console.error(`Origin notes scrub: ${message}`);
   if (exitCode !== 0) process.exitCode = exitCode;
 }

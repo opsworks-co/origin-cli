@@ -27,8 +27,12 @@ import { isSubagentSpawnTool } from '../../subagent-tools.js';
 import { recordWriteTree } from '../../session-write-trees.js';
 import { armForeignTreeProbes, recordForeignTrees, settleForeignTreeProbes } from '../../foreign-trees.js';
 import { spawn } from 'child_process';
+import { newNameHints } from '../../codemap/hint.js';
+import { allowedToolsBlockMessage, allowedToolsFromRules, isToolAllowed } from '../../allowed-tools.js';
+import { BUDGET_BLOCKING_AGENTS } from '../../budget-breach.js';
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { LIVE_EDIT_CONTENT_MAX, LIVE_EDIT_MAX_TOTAL_BYTES, repoRemoteUrl, PENDING_WRITE_TTL_MS, STABLE_SESSION_ID_AGENTS, baselineShaForTree, currentSessionWorkTree, resumeEndedConversationState, editContentBytes, enforceBudgetLockout, fileNamedInCommand, findStateForHookInput, isInsideRepo, liveCaptureEnabled, liveLedgerBytes, recordProbedShellEdits } from '../hooks.js';
 
@@ -236,6 +240,85 @@ export function fileCardsForTool(
   return cards;
 }
 
+// A name's answer is a few lines read from one small file, so the cap is about
+// not nagging the agent, not about cost.
+export const CODE_MAP_HINTS_PER_SESSION = 5;
+
+/**
+ * The code map's answer for each name this tool call searches for that the
+ * session has not been answered yet. Names with no hit are not recorded, so
+ * they do not use up the cap. Mutates `state`.
+ */
+export function codeMapHintsForTool(
+  state: SessionState,
+  toolName: string,
+  toolInput: unknown,
+  cwd: string,
+): string[] {
+  const answered = new Set(state.codeMapHintNames || []);
+  const hits = newNameHints(answered, CODE_MAP_HINTS_PER_SESSION, toolName, toolInput, cwd);
+  if (!hits.length) return [];
+  for (const hit of hits) answered.add(hit.name);
+  state.codeMapHintNames = [...answered];
+  return hits.map((h) => h.text);
+}
+
+/**
+ * Refuse a tool the agent's "Allowed tools" list leaves out (allowed-tools.ts).
+ *
+ * The list comes from the session's cached enforcement rules. A cached list
+ * that refuses the call is re-read first when it is older than `ttlMs`, so an
+ * admin who widens the list unblocks a running session without waiting for
+ * the next heartbeat. Exit 2 stops the tool where the agent honours it
+ * (Claude Code, Gemini CLI); elsewhere the refusal is a warning on stderr.
+ * Every refusal is reported to the audit log.
+ */
+export async function enforceAllowedTools(
+  state: SessionState,
+  input: Record<string, any>,
+  agentSlug: string | undefined,
+  saveCwd: string,
+  ttlMs: number,
+): Promise<void> {
+  const toolName = typeof input.tool_name === 'string' ? input.tool_name : undefined;
+  let allowed = allowedToolsFromRules(state.enforcementRules);
+  if (isToolAllowed(allowed, toolName)) return;
+  if (
+    isConnectedMode() &&
+    state.sessionId && !state.sessionId.startsWith('local-') &&
+    Date.now() - (state.enforcementRulesFetchedAt || 0) > ttlMs
+  ) {
+    try {
+      const fresh = await api.refreshSessionPolicies(state.sessionId);
+      state.enforcementRules = fresh.enforcementRules;
+      if (fresh.activePolicies) state.activePolicies = fresh.activePolicies;
+      state.enforcementRulesFetchedAt = Date.now();
+      saveSessionState(state, saveCwd, state.sessionTag);
+      allowed = allowedToolsFromRules(state.enforcementRules);
+      if (isToolAllowed(allowed, toolName)) return;
+    } catch { /* keep the cached list — the last word from the server */ }
+  }
+  if (!allowed || !toolName) return;
+  const rule = state.enforcementRules?.find((r) => r?.type === 'ALLOWED_TOOLS');
+  const reason = allowedToolsBlockMessage(toolName, allowed, rule?.policyName);
+  const canBlock = BUDGET_BLOCKING_AGENTS.has((agentSlug || state.agentSlug || 'claude-code').toLowerCase());
+  debugLog('pre-tool-use', canBlock ? 'BLOCKED by allowed tools' : 'allowed tools warning (agent cannot block)', { tool: toolName });
+  if (isConnectedMode()) {
+    try {
+      const agentCfg = loadConfig();
+      await api.reportViolation({
+        machineId: agentCfg?.machineId || 'unknown',
+        policyType: 'ALLOWED_TOOLS',
+        policyName: rule?.policyName || 'Allowed tools',
+        description: `[pre-tool-use] "${toolName}" is not an allowed tool — ${canBlock ? 'blocked' : 'warned (agent cannot block)'}`,
+        sessionId: state.sessionId && !state.sessionId.startsWith('local-') ? state.sessionId : undefined,
+      });
+    } catch { /* never block the block on reporting */ }
+  }
+  process.stderr.write(reason + '\n');
+  if (canBlock) process.exit(2);
+}
+
 export async function handlePreToolUse(rawInput: Record<string, any>, agentSlug?: string): Promise<void> {
   // Every agent names these fields differently; normalise before anything
   // reads them, or the handler quietly no-ops for agents it was not written
@@ -391,8 +474,31 @@ export async function handlePreToolUse(rawInput: Record<string, any>, agentSlug?
       });
       debugLog('pre-tool-use', 'commit command in flight', { tool: input.tool_name, cwd: hookCwd });
       try { saveSessionState(state, saveCwd, state.sessionTag); } catch { /* non-fatal */ }
+    } else if (isShellTool(input.tool_name || '') && /\bc?hg\b/.test(shellCommandText(toolInput))) {
+      // OR-70 R10: Mercurial's `commit` hook is a separate process too
+      // (hg-attribution.ts pickHgSession). Same claim, its own recognizer; the
+      // cwd is where hg commits (`cd X &&`, `-R`, `--cwd` followed), so the
+      // hook can match it to its repository root.
+      const { hgCommitInvocations } = await import('../../hg-commit-command.js');
+      const hgCommits = hgCommitInvocations(shellCommandText(toolInput), hookCwd);
+      if (hgCommits.length > 0) {
+        setCommitCommandInFlight(state, {
+          at: new Date().toISOString(),
+          ...(input.tool_call_id || input.tool_use_id ? { toolCallId: String(input.tool_call_id || input.tool_use_id) } : {}),
+          cwd: hgCommits[0].dir,
+          turn: Number.isInteger(state.activeTurn?.index) ? state.activeTurn!.index : (state.lastClosedTurnIndex ?? -1) + 1,
+        });
+        debugLog('pre-tool-use', 'hg commit command in flight', { tool: input.tool_name, cwd: hgCommits[0].dir });
+        try { saveSessionState(state, saveCwd, state.sessionTag); } catch { /* non-fatal */ }
+      }
     }
   } catch { /* best-effort — never block a tool call on it */ }
+
+  // OR-52: a `svn commit` gets its revision number from the server, and only
+  // this call's output says which. Note the call now (where its shell is, what
+  // it commits); post-tool-use reads the number and publishes the record. No
+  // network, nothing written to the working copy.
+  await noteSvnCommitClaim(state, input);
 
   // ── Lazy multi-repo attach ──────────────────────────────────────────────
   // If the agent touches a file in a sibling repo, attach it now instead of
@@ -461,6 +567,9 @@ export async function handlePreToolUse(rawInput: Record<string, any>, agentSlug?
     }
   }
 
+  // ── Agent config: Allowed tools ───────────────────────────────────────
+  await enforceAllowedTools(state, input, agentSlug, saveCwd, POLICY_REFRESH_TTL_MS);
+
   // ── Budget lockout gate ────────────────────────────────────────────────
   // Blocks tool calls mid-session once a hard cap is breached (the flag
   // is set by the heartbeat ping or the previous turn's stop PATCH), so
@@ -516,6 +625,16 @@ export async function handlePreToolUse(rawInput: Record<string, any>, agentSlug?
       if (cards.length) {
         injected.push(...cards);
         debugLog('pre-tool-use', 'file card injected', { count: cards.length, checked: state.fileCardsChecked?.length });
+      }
+    } catch { /* enrichment — never block the tool call */ }
+  }
+
+  if (agentSlug !== 'codex' && variantAllowsFileCards()) {
+    try {
+      const hints = codeMapHintsForTool(state, input.tool_name || '', input.tool_input, hookCwd);
+      if (hints.length) {
+        injected.push(...hints);
+        debugLog('pre-tool-use', 'code map hint injected', { count: hints.length });
       }
     } catch { /* enrichment — never block the tool call */ }
   }
@@ -834,6 +953,81 @@ function clearOwnCommitClaim(state: SessionState, input: Record<string, any>, sa
 }
 
 /**
+ * OR-52: record that this shell call runs `svn commit` (svn-attribution.ts).
+ * A word test first, so a call that never mentions svn loads nothing.
+ * Best-effort: never blocks or fails the tool call.
+ */
+async function noteSvnCommitClaim(state: SessionState, input: Record<string, any>): Promise<void> {
+  try {
+    if (!isShellTool(input.tool_name || '') || !/\bsvn\b/.test(shellCommandText(input.tool_input || {}))) return;
+    const svn = await import('../../svn-attribution.js');
+    const n = svn.noteSvnCommitFromHook(state.sessionId, input, { claimDir: svn.svnClaimDir() });
+    if (n > 0) debugLog('pre-tool-use', 'svn commit in flight', { invocations: n });
+  } catch (err) {
+    debugLog('pre-tool-use', 'svn commit claim failed (non-fatal)', { message: (err as Error)?.message });
+  }
+}
+
+/**
+ * OR-52: the call that announced a `svn commit` has returned. Take its claim
+ * and, when the call succeeded, publish the record of the revision its output
+ * names (svn-attribution.ts). Prints nothing, never throws, and never changes
+ * the tool call's result.
+ */
+async function settleSvnCommitClaim(state: SessionState, input: Record<string, any>, failed: boolean, saveCwd?: string): Promise<void> {
+  try {
+    // Most calls: no claim was ever written, so nothing to load.
+    if (!state.sessionId || !fs.existsSync(path.join(os.homedir(), '.origin', 'svn-commit-claims'))) return;
+    const svn = await import('../../svn-attribution.js');
+    const queue = await import('../../update-queue.js');
+    const { cliVersion } = await import('../../cli-version.js');
+    const log = (e: string, m: string, d?: unknown) => debugLog(e, m, d);
+    // One `svn diff` per revision, shared by the line claims and diff_stats (OR-108).
+    const patchSources = await import('../../vcs-commit-patch-source.js');
+    const sources = new Map<string, ReturnType<typeof patchSources.svnCommitPatchSource>>();
+    const sourceFor = (rootUrl: string) => {
+      if (!sources.has(rootUrl)) sources.set(rootUrl, patchSources.withMemoizedPatch(patchSources.svnCommitPatchSource(rootUrl)));
+      return sources.get(rootUrl)!;
+    };
+    const outcome = await svn.settleSvnCommitFromHook(state, input, failed, {
+      diffStats: async (revision, wc) => {
+        const { diffStatsFromPatch } = await import('../../revision-diff-stats.js');
+        return diffStatsFromPatch(sourceFor(wc.reposRootUrl).patch(revision, [], [], undefined));
+      },
+      // OR-70: this call's turn made the revision; its edits give the lines,
+      // under the repository-root paths RhodeCode shows (`trunk/…`, D4).
+      lineClaims: async (revision, wc) => {
+        const prefix = svn.svnWcRepoPrefix(wc.wcRoot);
+        if (prefix === null) return undefined;
+        const vcs = await import('../../vcs-line-claims.js');
+        const { SVN_LINE_CLAIM_BUDGET_MS } = await import('../../attribution-line-claims.js');
+        if (vcs.attestVcsCommitTurn(state, 'svn', revision) && saveCwd) {
+          try { saveSessionState(state, saveCwd, state.sessionTag); } catch { /* non-fatal */ }
+        }
+        return vcs.vcsLineClaims(state, {
+          vcs: 'svn', id: revision, root: wc.wcRoot, source: sourceFor(wc.reposRootUrl),
+          mapPath: vcs.rootRelativePathMapper(state.repoPath || wc.wcRoot, wc.wcRoot, prefix),
+          budgetMs: SVN_LINE_CLAIM_BUDGET_MS,
+        });
+      },
+      claimDir: svn.svnClaimDir(),
+      loggedIn: isConnectedMode,
+      wcInfo: svn.svnWorkingCopyInfo,
+      cliVersion,
+      publish: (payload) => api.publishRevisionAttribution(payload, { timeoutMs: 4_000 }),
+      isRetriable: queue.isRetriableApiError,
+      enqueue: (sessionId, payload, err) => { queue.enqueueFailedUpdate('publishRevision', sessionId, payload, err, log); },
+      drain: () => queue.drainQueueFromHook(log),
+      log,
+      now: () => new Date(),
+    });
+    if (outcome) debugLog('svn-commit', outcome);
+  } catch (err) {
+    debugLog('svn-commit', 'settle failed (non-fatal)', { message: (err as Error)?.message });
+  }
+}
+
+/**
  * A tool call FAILED. Claude Code reports that on its own event,
  * PostToolUseFailure, and never fires PostToolUse for it — so a `git commit`
  * that exited non-zero (a pre-commit hook refused, nothing staged) left its
@@ -849,6 +1043,8 @@ export async function handlePostToolUseFailure(rawInput: Record<string, any>, ag
     debugLog('post-tool-use-failure', 'ABORT: no session state');
     return;
   }
+  // A failed `svn commit` committed nothing to attribute: drop its claim.
+  await settleSvnCommitClaim(found.state, input, true);
   if (clearOwnCommitClaim(found.state, input, found.saveCwd)) {
     debugLog('post-tool-use-failure', 'commit claim ended — the call failed', { tool: input.tool_name });
   }
@@ -884,6 +1080,8 @@ export async function handlePostToolUse(rawInput: Record<string, any>, agentSlug
   }
 
   clearOwnCommitClaim(state, input, saveCwd);
+  // OR-52: this call's `svn commit`, if it announced one, made revision N.
+  await settleSvnCommitClaim(state, input, agentToolCallFailed(state, input), saveCwd);
 
   if (state.subagents && state.subagents.length > 0) {
     // Match the post-use to its pre-use record.

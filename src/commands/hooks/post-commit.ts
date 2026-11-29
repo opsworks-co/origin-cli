@@ -9,6 +9,7 @@ import { getGeminiPromptsTimeline } from '../../agents/gemini.js';
 import { attributionPgrepChecks, firstSpecificModel, isCodexLikeModel, sessionMatchesAgent, standalonePgrepChecks } from '../../agents/registry.js';
 import { api } from '../../api.js';
 import { maybeAutoSyncBenchmark } from '../../benchmark-auto-sync.js';
+import { maybeSpawnCodeMapBuild } from '../../codemap/background.js';
 import { backfillCodexPromptMappings } from '../../codex-prompt-mapping.js';
 import { isConnectedMode, loadConfig } from '../../config.js';
 import { debugLog } from '../../debug-log.js';
@@ -3423,6 +3424,8 @@ export async function handlePostCommit(): Promise<void> {
   // at most once/day/repo, in a detached background process (never blocks the
   // commit). No-op when not logged in. See benchmark-auto-sync.ts.
   try { maybeAutoSyncBenchmark(repoPath); } catch { /* never break the hook */ }
+  // Code map: map the checkout the commit happened in (hookCwd, not the canonical repoPath; the spawner resolves the working root itself, no extra git). HEAD moved, so spawn a detached incremental rebuild (debounced; never parses here).
+  try { maybeSpawnCodeMapBuild(hookCwd); } catch { /* best-effort */ }
 
   debugLog('post-commit', '=== GIT HOOK COMPLETE ===');
 }

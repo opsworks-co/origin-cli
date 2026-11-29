@@ -300,6 +300,57 @@ describe('origin review runner — orchestrator issues', () => {
   });
 });
 
+describe('origin review runner — issues started on this machine from the web', () => {
+  const irun = { id: 'irun-1', repoId: 'repo-1', repoFullName: 'acme/lib', shortId: 'app-7', agent: 'claude' };
+
+  it('launches a claimed issue run in the matching checkout before any review, and reports how it went', async () => {
+    const launched: Array<{ id: string; cwd: string }> = [];
+    const reports: Array<{ id: string; ok: boolean; output: string }> = [];
+    const claim = vi.fn<ReviewRunnerDeps['claim']>().mockResolvedValue({ run: null });
+    const claimIssue = vi.fn(async () => ({ run: irun }));
+    const { deps, lines } = fakeDeps({
+      claim,
+      claimIssue,
+      launchIssue: async (r, cwd) => { launched.push({ id: r.id, cwd }); return { ok: true, output: 'started' }; },
+      reportIssue: async (id, data) => { reports.push({ id, ...data }); },
+    });
+    expect(await reviewRunnerCycle([{ path: app, fullName: 'acme/app' }, { path: lib, fullName: 'acme/lib' }], deps)).toBe('ran');
+    expect(claimIssue).toHaveBeenCalledWith({ machineId: 'box', repos: ['acme/app', 'acme/lib'], raceArms: true, models: true });
+    expect(launched.map((l) => l.id)).toEqual(['irun-1']);
+    expect(real(launched[0].cwd)).toBe(real(lib));
+    expect(reports).toEqual([{ id: 'irun-1', ok: true, output: 'started' }]);
+    expect(claim).not.toHaveBeenCalled();
+    expect(lines.join('\n')).toMatch(/▶ issue: app-7 with claude on acme\/lib/);
+  });
+
+  it('reports no checkout as a failed launch, and a failing claim (an older server) never stops the reviews', async () => {
+    const reports: Array<{ ok: boolean; output: string }> = [];
+    const none = fakeDeps({ claimIssue: async () => ({ run: { ...irun, repoFullName: 'acme/elsewhere' } }), launchIssue: async () => ({ ok: true, output: '' }), reportIssue: async (_id, d) => { reports.push(d); } });
+    await reviewRunnerCycle([{ path: lib, fullName: 'acme/lib' }], none.deps);
+    expect(reports).toEqual([{ ok: false, output: 'no checkout of acme/elsewhere on box' }]);
+    const run: ClaimedReviewRun = { id: 'run-9', prNumber: 9, repoFullName: 'acme/lib', reviewerName: 'Security' };
+    const old = fakeDeps({ claim: async () => ({ run }), claimIssue: async () => { throw new Error('404'); }, launchIssue: vi.fn(), reportIssue: vi.fn() });
+    await reviewRunnerCycle([{ path: lib, fullName: 'acme/lib' }], old.deps);
+    expect(old.ranIn.map((r) => r.runId)).toEqual(['run-9']);
+  });
+
+  it('says in its hello which agents are here, checked once and not on every hello', async () => {
+    const hello = vi.fn(async (_data: RunnerHello) => ({ slots: 0 }));
+    const agents = vi.fn(async () => [{ agent: 'claude', usable: true, problem: null }, { agent: 'codex', usable: false, problem: 'Signed out.' }]);
+    const { deps } = fakeDeps({ hello, agents });
+    await reviewRunnerCommand({ once: true }, deps);
+    expect(hello).toHaveBeenCalledWith(expect.objectContaining({ agents: [{ agent: 'claude', usable: true, problem: null }, { agent: 'codex', usable: false, problem: 'Signed out.' }] }));
+    expect(agents).toHaveBeenCalledTimes(1);
+  });
+
+  it('--local-ci-only takes no issue runs and reports no agents', () => {
+    const { deps } = fakeDeps({ claimIssue: vi.fn(), launchIssue: vi.fn(), reportIssue: vi.fn(), agents: vi.fn() });
+    const mode = depsForRunnerMode({ localCiOnly: true }, deps);
+    expect('deps' in mode && mode.deps.claimIssue).toBeFalsy();
+    expect('deps' in mode && mode.deps.agents).toBeFalsy();
+  });
+});
+
 describe('--parallel', () => {
   it('reads a worker count, 1 for anything that is not a positive number, capped at MAX_PARALLEL', () => {
     expect(parallelWorkers(undefined)).toBe(1);
@@ -491,5 +542,168 @@ describe('--no-local-ci / --local-ci-only', () => {
     const { deps } = fakeDeps({ worker: () => ({ instance: 'w', runReview: vi.fn() }) as any });
     const mode = depsForRunnerMode({ localCiOnly: true }, deps);
     expect('deps' in mode && mode.deps.worker).toBeUndefined();
+  });
+});
+
+describe('a runner upgrades itself', () => {
+  it('installs a newer CLI before taking work, then exits to restart onto it', async () => {
+    const claim = vi.fn(async () => ({ run: null }));
+    const selfUpgrade = vi.fn(async () => ({ kind: 'upgraded' as const, from: '1', to: '2' }));
+    const { deps, lines, exits } = fakeDeps({ claim, selfUpgrade });
+    await reviewRunnerCommand({}, deps);
+    expect(selfUpgrade).toHaveBeenCalledTimes(1);
+    expect(claim).not.toHaveBeenCalled();
+    expect(lines.join('\n')).toContain('Upgraded the CLI 1 → 2');
+    expect(exits).toEqual([0]);
+  });
+
+  it('asks once per RUNNER_UPGRADE_MS, keeps working when nothing newer is out, and says why an upgrade failed', async () => {
+    const answers = [{ kind: 'current' as const }, { kind: 'failed' as const, from: '1', to: '2', why: 'EACCES: permission denied' }];
+    const selfUpgrade = vi.fn(async () => answers[Math.min(selfUpgrade.mock.calls.length - 1, 1)]);
+    let polls = 0;
+    let version = '1';
+    const now = vi.spyOn(Date, 'now');
+    let t = 1_000_000_000_000;
+    now.mockImplementation(() => t);
+    try {
+      const { deps, lines, exits } = fakeDeps({
+        selfUpgrade,
+        claim: async () => { polls++; return { run: null }; },
+        // Each idle sleep is 4 minutes; after the eighth poll someone upgrades by hand.
+        sleep: async () => { t += 4 * 60_000; if (polls >= 8) version = '2'; },
+        version: () => version,
+      });
+      await reviewRunnerCommand({}, deps);
+      // Polls every 4 minutes: asked at 0, 12 and 24 minutes — not at every poll.
+      expect(polls).toBe(9);
+      expect(selfUpgrade).toHaveBeenCalledTimes(3);
+      expect(lines.filter((l) => l.includes('Could not upgrade the CLI 1 → 2: EACCES: permission denied'))).toHaveLength(2);
+      expect(exits).toEqual([0]);
+    } finally { now.mockRestore(); }
+  });
+
+  it('says in its next hello why it could not upgrade, so Settings → Runners shows it, and clears it once current', async () => {
+    const answers = [
+      { kind: 'failed' as const, from: '1', to: '2', why: 'EACCES: permission denied' },
+      { kind: 'current' as const },
+    ];
+    const selfUpgrade = vi.fn(async () => answers[Math.min(selfUpgrade.mock.calls.length - 1, 1)]);
+    const said: Array<RunnerHello['upgrade']> = [];
+    const hello = vi.fn(async (data: RunnerHello) => { said.push(data.upgrade === undefined ? undefined : JSON.parse(JSON.stringify(data.upgrade))); return { slots: 1 }; });
+    let polls = 0;
+    let version = '1';
+    const now = vi.spyOn(Date, 'now');
+    let t = 1_000_000_000_000;
+    now.mockImplementation(() => t);
+    try {
+      const { deps } = fakeDeps({
+        hello, selfUpgrade,
+        claim: async () => { polls++; return { run: null }; },
+        sleep: async () => { t += 4 * 60_000; if (polls >= 6) version = '2'; },
+        version: () => version,
+      });
+      await reviewRunnerCommand({}, deps);
+      // The first hello is before any check; the failure goes out at once, not a minute later.
+      expect(said[0]).toBeUndefined();
+      expect(said).toContainEqual({ state: 'failed', to: '2', why: 'EACCES: permission denied' });
+      expect(said[said.length - 1]).toBeNull();
+    } finally { now.mockRestore(); }
+  });
+
+  it('never upgrades while a worker is on a run', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let version = '1';
+    let handedOut = false;
+    let running = false;
+    let finished = false;
+    let duringRun = 0;
+    let sleeps = 0;
+    const asked: boolean[] = [];
+    const selfUpgrade = vi.fn(async () => { asked.push(running); if (running) duringRun++; return { kind: 'current' as const }; });
+    const now = vi.spyOn(Date, 'now');
+    let t = 1_000_000_000_000;
+    now.mockImplementation(() => t);
+    try {
+      const { deps } = fakeDeps({
+        instance: 'w0',
+        selfUpgrade,
+        // Worker 1 takes the one run and holds it; worker 0 idles past many upgrade windows.
+        claim: async (d) => {
+          if (d.instance !== 'w1' || handedOut) return { run: null };
+          handedOut = true;
+          return { run: { id: 'run-1', prNumber: 7, repoFullName: 'acme/app', reviewerName: 'R' } };
+        },
+        runReview: async (runId) => {
+          running = true; await held; running = false; finished = true;
+          return { runId, ok: true, branch: null, worktree: null, headSha: null, error: null, result: null };
+        },
+        worker: () => ({ instance: 'w1', runReview: deps.runReview }),
+        sleep: async () => {
+          sleeps++; t += 11 * 60_000;
+          await new Promise((r) => setImmediate(r));
+          if (sleeps === 6) release();
+          if (finished && sleeps >= 10) version = '2';
+        },
+        version: () => version,
+      });
+      await reviewRunnerCommand({ parallel: '2' }, deps);
+      expect(finished).toBe(true);
+      expect(duringRun).toBe(0);
+      // It did ask: at start, before the run, and again once the run was over.
+      expect(asked.length).toBeGreaterThanOrEqual(2);
+    } finally { now.mockRestore(); }
+  });
+
+  it('takes no new issue run while a newer CLI waits for one to end, asks again each minute, then upgrades', async () => {
+    const answers = [
+      { kind: 'waiting' as const, from: '1', to: '2', runs: ['ori-f50c'] },
+      { kind: 'waiting' as const, from: '1', to: '2', runs: ['ori-f50c'] },
+      { kind: 'upgraded' as const, from: '1', to: '2' },
+    ];
+    const selfUpgrade = vi.fn(async () => answers[Math.min(selfUpgrade.mock.calls.length - 1, 2)]);
+    const claim = vi.fn(async () => ({ run: null }));
+    const claimIssue = vi.fn(async () => ({ run: null }));
+    const now = vi.spyOn(Date, 'now');
+    let t = 1_000_000_000_000;
+    now.mockImplementation(() => t);
+    try {
+      const { deps, lines, exits } = fakeDeps({
+        selfUpgrade, claim, claimIssue, launchIssue: vi.fn(), reportIssue: vi.fn(),
+        sleep: async () => { t += 61_000; },
+      });
+      await reviewRunnerCommand({}, deps);
+      // Asked at start and again a minute apart, not ten: 3 asks over 2 polls.
+      expect(selfUpgrade).toHaveBeenCalledTimes(3);
+      expect(claim).toHaveBeenCalledTimes(2);
+      // Reviews went on; no issue run was claimed while the upgrade waited.
+      expect(claimIssue).not.toHaveBeenCalled();
+      expect(lines.filter((l) => l.includes('upgrading once the run on ori-f50c ends'))).toHaveLength(1);
+      expect(lines.join('\n')).toContain('Upgraded the CLI 1 → 2');
+      expect(exits).toEqual([0]);
+    } finally { now.mockRestore(); }
+  });
+
+  it('takes issue runs again when the newer CLI turns out not to be needed', async () => {
+    const answers = [{ kind: 'waiting' as const, from: '1', to: '2', runs: ['a', 'b'] }, { kind: 'current' as const }];
+    const selfUpgrade = vi.fn(async () => answers[Math.min(selfUpgrade.mock.calls.length - 1, 1)]);
+    const claimIssue = vi.fn(async () => ({ run: null }));
+    let polls = 0;
+    let version = '1';
+    const now = vi.spyOn(Date, 'now');
+    let t = 1_000_000_000_000;
+    now.mockImplementation(() => t);
+    try {
+      const { deps, lines } = fakeDeps({
+        selfUpgrade, claimIssue, launchIssue: vi.fn(), reportIssue: vi.fn(),
+        claim: async () => { polls++; return { run: null }; },
+        sleep: async () => { t += 61_000; if (polls >= 3) version = '2'; },
+        version: () => version,
+      });
+      await reviewRunnerCommand({}, deps);
+      expect(lines.join('\n')).toContain('upgrading once 2 issue runs end');
+      // The first poll skipped issue runs; the later ones took them again.
+      expect(claimIssue.mock.calls.length).toBe(polls - 1);
+    } finally { now.mockRestore(); }
   });
 });

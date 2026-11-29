@@ -15,12 +15,20 @@ interface UpdateCheckResult {
   latest: string;
   updateAvailable: boolean;
   downloadUrl?: string;
+  /** Oldest CLI that writes line-level attribution (server's `minVersion`). */
+  minVersion?: string;
 }
 
 interface CacheEntry {
   latest: string;
   checkedAt: string;
+  /** Absent in caches written before OR-57 — read as "no minimum known". */
+  minVersion?: string;
 }
+
+const VERSION_RE = /^\d+\.\d+\.\d+$/;
+const readableVersion = (v: unknown): string | undefined =>
+  typeof v === 'string' && VERSION_RE.test(v.trim()) ? v.trim() : undefined;
 
 /**
  * Check if a newer version of the Origin CLI is available on npm.
@@ -46,6 +54,7 @@ export async function checkForUpdate(): Promise<UpdateCheckResult | null> {
         current,
         latest: cached.latest,
         updateAvailable: isNewer(cached.latest, current),
+        ...(cached.minVersion ? { minVersion: cached.minVersion } : {}),
       };
     }
 
@@ -65,18 +74,21 @@ export async function checkForUpdate(): Promise<UpdateCheckResult | null> {
 
       if (!res.ok) return null;
 
-      const data = await res.json() as { version?: string; downloadUrl?: string };
+      const data = await res.json() as { version?: string; downloadUrl?: string; minVersion?: unknown };
       const latest = data.version;
       if (!latest) return null;
+      // Older servers send no minVersion; nothing is then said about it.
+      const minVersion = readableVersion(data.minVersion);
 
       // Write cache
-      writeCache({ latest, checkedAt: new Date().toISOString() });
+      writeCache({ latest, checkedAt: new Date().toISOString(), ...(minVersion ? { minVersion } : {}) });
 
       return {
         current,
         latest,
         updateAvailable: isNewer(latest, current),
         downloadUrl: data.downloadUrl,
+        ...(minVersion ? { minVersion } : {}),
       };
     } catch {
       clearTimeout(timeout);
@@ -93,7 +105,59 @@ export async function checkForUpdate(): Promise<UpdateCheckResult | null> {
 export function formatUpdateBanner(result: UpdateCheckResult): string {
   if (!result.updateAvailable) return '';
   const url = result.downloadUrl || 'https://getorigin.io/cli/origin-cli-latest.tgz';
-  return `\n  Update available: ${result.current} -> ${result.latest}\n  Run: npm install -g ${url}\n     or: origin upgrade\n`;
+  const below = isBelowMinimum(result.current, result.minVersion)
+    ? `  ${lineAttributionConsequence()}\n`
+    : '';
+  return `\n  Update available: ${result.current} -> ${result.latest}\n${below}  Run: npm install -g ${url}\n     or: origin upgrade\n`;
+}
+
+// ── Line-attribution minimum (OR-57) ─────────────────────────────────────
+//
+// A CLI below the server's `minVersion` still captures everything — nothing
+// is blocked — but writes commit-level notes, so its commits show as
+// approximate attribution. These say so: in the update banner, in
+// `origin doctor`/`origin status` (from the cache, no network) and in the
+// session-start hook (from the server's `cli.belowMinimum`, no extra request).
+
+/** True only when both versions are readable and `current` is older. */
+export function isBelowMinimum(current: string | null | undefined, minVersion: string | null | undefined): boolean {
+  const c = readableVersion(current);
+  const m = readableVersion(minVersion);
+  return !!(c && m && compareVersions(c, m) < 0);
+}
+
+export function lineAttributionConsequence(): string {
+  return 'Your commits get commit-level (approximate) attribution until you upgrade.';
+}
+
+/** The one-line warning the session-start hook, doctor and status print. */
+export function formatLineAttributionNotice(current: string, minVersion: string): string {
+  return `Origin CLI ${current} is older than ${minVersion}: your commits get commit-level (approximate) attribution. Run: origin upgrade`;
+}
+
+/**
+ * `cli` from a session start response → the notice, or null. Present only
+ * when the server said `belowMinimum: true` with a readable `minVersion`.
+ */
+export function lineAttributionNoticeFromStart(cli: unknown, current: string): string | null {
+  if (!cli || typeof cli !== 'object') return null;
+  const c = cli as { belowMinimum?: unknown; minVersion?: unknown };
+  const min = readableVersion(c.minVersion);
+  if (c.belowMinimum !== true || !min) return null;
+  return formatLineAttributionNotice(current, min);
+}
+
+/**
+ * For `origin doctor` / `origin status`: the notice when the cached
+ * `minVersion` (written by the last update check) is above this CLI. Reads
+ * the cache even past its 24h TTL — the minimum rarely moves — and never
+ * touches the network. Null when nothing is cached or nothing is wrong.
+ */
+export function cachedLineAttributionNotice(current: string | null = getCurrentVersion()): string | null {
+  const entry = readCacheEntry();
+  const min = readableVersion(entry?.minVersion);
+  if (!current || !min || !isBelowMinimum(current, min)) return null;
+  return formatLineAttributionNotice(current, min);
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -128,16 +192,23 @@ export function getCurrentVersion(): string | null {
   }
 }
 
-function readCache(): CacheEntry | null {
+function readCacheEntry(): CacheEntry | null {
   try {
-    const raw = fs.readFileSync(CACHE_PATH, 'utf-8');
-    const entry: CacheEntry = JSON.parse(raw);
-    const age = Date.now() - new Date(entry.checkedAt).getTime();
-    if (age < CACHE_TTL_MS) return entry;
-    return null; // expired
+    const entry = JSON.parse(fs.readFileSync(CACHE_PATH, 'utf-8'));
+    if (!entry || typeof entry !== 'object') return null;
+    const minVersion = readableVersion(entry.minVersion);
+    return { latest: entry.latest, checkedAt: entry.checkedAt, ...(minVersion ? { minVersion } : {}) };
   } catch {
     return null;
   }
+}
+
+function readCache(): CacheEntry | null {
+  const entry = readCacheEntry();
+  if (!entry) return null;
+  const age = Date.now() - new Date(entry.checkedAt).getTime();
+  if (age < CACHE_TTL_MS) return entry;
+  return null; // expired
 }
 
 function writeCache(entry: CacheEntry): void {

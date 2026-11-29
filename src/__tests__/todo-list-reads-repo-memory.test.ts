@@ -141,6 +141,22 @@ describe('origin todo list reads the repo memory notes', () => {
     expect(getOpenTodos(repo)).toEqual([]);
   });
 
+  // A typed TODO is in the local store AND in the note. `remove` used to drop
+  // only the store copy and say "Removed"; the note's copy then came straight
+  // back on the next read (prod task 7c396678, 2026-11-22).
+  it('removing a typed TODO closes its copy in the note too, so it does not come back', () => {
+    const manual = addManualTodo('P4 throwaway task to remove', repo);
+    expect(getOpenTodos(repo).map((t) => t.id)).toEqual([manual.id]);
+
+    const removed = removeTodo(manual.id, repo);
+    expect(removed?.mode).toBe('closed');
+    expect(getOpenTodos(repo)).toEqual([]);
+    expect(readMemoryTodos(repo)).toEqual([]);
+    expect(readTodoClosures(repo).map((c) => [c.key, c.state])).toEqual([
+      [todoClosureKey('P4 throwaway task to remove'), 'closed'],
+    ]);
+  });
+
   it('a hand-added TODO sits beside the memory ones, and adding no longer throws', () => {
     writeSessionMemory(repo, entry({ openTodos: ['from the notes'] }) as any);
 

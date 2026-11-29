@@ -33,6 +33,13 @@ export const ISSUE_PROMPT_EDIT_MAX_CHARS = 20000;
  */
 export const REVIEW_FIX_PROMPT_MAX_CHARS = ISSUE_PROMPT_EDIT_MAX_CHARS;
 
+/**
+ * Issues whose description IS the task, so they get the larger prompt: a PR
+ * review fix ("review"), and a switch-off an agent does ("revert": the rules
+ * and the prompt's diff, apps/api services/revert-agent.ts).
+ */
+const BIG_PROMPT_SOURCES = new Set(['review', 'revert']);
+
 export interface IssuePromptInput {
   shortId: string;
   title: string;
@@ -65,6 +72,11 @@ export interface IssuePromptInput {
    * with the answers a person gave, oldest first. Unanswered ones are left out.
    */
   clarifications?: Array<{ question: string; answer: string | null }>;
+  /**
+   * Auto-answer is on (Repo.issueAutoAnswer / Issue.autoAnswer): nobody will
+   * answer a question, so the agent decides open choices itself and keeps going.
+   */
+  autoAnswer?: boolean;
   /** What the pre-start pass found out before this run: where the work is, how to go about it. */
   brief?: string | null;
   /**
@@ -105,7 +117,16 @@ function closingText(input: IssuePromptInput): string {
   const ref = issueRef(input);
   const host = input.hostIssue ? ({ github: 'GitHub', gitlab: 'GitLab', jira: 'Jira' } as const)[input.hostIssue.provider] : null;
   const closing: string[] = ['', '', 'When you are done:'];
-  closing.push(input.branch && input.pullRequest
+  const investigation = !input.pullRequest && isInvestigation(input);
+  if (investigation) {
+    // A question, not a change: the answer is the result. Without this the
+    // agent was told only to commit, and a "find out why" run had nowhere to
+    // put what it found.
+    closing.push('- This issue asks a question: what you find is the result. Reproduce or measure it, find the cause, and give the evidence in your final message — what you ran, what you saw, and what causes it.');
+    closing.push(input.branch
+      ? `- Change code only when the cause is in this repo and the fix is clear; then commit on the branch \`${input.branch}\` and mention ${ref} in the commit message. If nothing here needs to change, commit nothing.`
+      : `- Change code only when the cause is in this repo and the fix is clear; then commit and mention ${ref} in the commit message. If nothing here needs to change, commit nothing.`);
+  } else closing.push(input.branch && input.pullRequest
     ? `- Commit your work on the branch \`${input.branch}\`, mention ${ref} in the commit message, and push the branch so pull request #${input.pullRequest} updates. Do not open a new pull request.`
     : input.branch
       ? `- Commit your work on the branch \`${input.branch}\` and mention ${ref} in the commit message.`
@@ -117,16 +138,24 @@ function closingText(input: IssuePromptInput): string {
     closing.push(`- If you open a pull request, put \`Fixes ${ref}\` in its description so ${host} closes the issue when it merges.`);
   }
   if (input.memoryTodoId) {
-    closing.push(`- This issue is the repo-memory TODO ${input.memoryTodoId}. In your final message, include this line on its own: [Origin: Closes] ${input.memoryTodoId}`
-      + ` — and if you find it was already done and change nothing, name what did it on that line: [Origin: Closes] ${input.memoryTodoId} — already done in <commit sha or #PR>`);
+    // Two lines, not one sentence: run together with an em dash, an agent
+    // copied "[Origin: Closes] <id> — and if you find…" as its marker.
+    closing.push(`- This issue is the repo-memory TODO ${input.memoryTodoId}. In your final message, put this line on its own:`);
+    closing.push(`  [Origin: Closes] ${input.memoryTodoId}`);
+    closing.push(`  If it was already done and you change nothing, write instead: [Origin: Closes] ${input.memoryTodoId} — already done in <commit sha or #PR>`);
   }
-  closing.push('- If something stops you, say what and why instead of guessing. If the issue leaves a choice open that a person must make, stop and ask it as a question: they answer on the issue and the next run gets the answer.');
+  closing.push(input.autoAnswer
+    // Auto-answer: nobody is watching to answer, so a choice is the agent's to make.
+    ? '- Nobody will answer questions on this issue: work on it alone. When the issue leaves a choice open, pick your best answer from the code, the issue and the repo\'s conventions, write it down as a line on its own — [Origin: Decision] <the choice> — <why> — and keep going. Stop only for what you cannot get yourself, like access or a secret.'
+    : '- If something stops you, say what and why instead of guessing. If the issue leaves a choice open that a person must make, stop and ask it as a question: they answer on the issue and the next run gets the answer.');
   // Read by the server when the session ends (apps/api/src/services/issue-outcome.ts):
   // it moves the issue to closed / review / blocked. Without it the issue
   // waits in review for a person to decide.
   closing.push('- End your final message with exactly one of these lines, on its own:');
   closing.push('  [Origin: Outcome] review — <what to check> (you changed code for a person to review)');
-  closing.push('  [Origin: Outcome] done — <why> (nothing needed changing: already fixed, not reproducible, or not needed)');
+  closing.push(investigation
+    ? '  [Origin: Outcome] done — <the cause, in a line> (you found the answer and nothing in this repo needs to change)'
+    : '  [Origin: Outcome] done — <why> (nothing needed changing: already fixed, not reproducible, or not needed)');
   closing.push('  [Origin: Outcome] blocked — <your question, or what you need> (you could not finish: a decision, access, or information is missing)');
   closing.push('  On a blocked line, end with your best answer from what you found, so the person can confirm or correct it instead of working it out: [Origin: Outcome] blocked — <question> | Best guess: <your answer, and why in a few words>');
   return closing.join('\n');
@@ -213,7 +242,11 @@ export function issueStartCommandLine(shortId: string, agent: IssueAgent = 'clau
  *   agy -i <prompt>          Antigravity's CLI, --prompt-interactive
  * A missing binary falls back to printing the prompt, to paste into the editor.
  */
-export function agentLaunchArgv(agent: IssueAgent, prompt: string): string[] | null {
+export function agentLaunchArgv(agent: IssueAgent, prompt: string, model?: string | null): string[] | null {
+  return withModel(launchArgvOf(agent, prompt), agent, model);
+}
+
+function launchArgvOf(agent: IssueAgent, prompt: string): string[] | null {
   switch (agent) {
     case 'claude': return ['claude', prompt];
     case 'codex': return ['codex', prompt];
@@ -223,6 +256,90 @@ export function agentLaunchArgv(agent: IssueAgent, prompt: string): string[] | n
     case 'antigravity': return ['agy', '-i', prompt];
     default: return null;
   }
+}
+
+/**
+ * A model as an agent's own flag takes it (`claude --model claude-opus-5-5`,
+ * `codex -m gpt-6.1`, `gemini -m gemini-4`): a plain id, one argv element.
+ */
+export const AGENT_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/;
+
+/** The agents Origin can start on a chosen model, and the flag each takes. */
+// cursor-agent, copilot and agy take --model right after the binary and refuse
+// an id the account doesn't have before they start (checked 2026-11-16).
+export const MODEL_FLAG: Partial<Record<IssueAgent, string>> = { claude: '--model', codex: '-m', gemini: '-m', cursor: '--model', copilot: '--model', antigravity: '--model' };
+
+/**
+ * The models the web's Start dialog offers per agent, newest first, beside
+ * "Default" (no flag: whatever the agent is set to). The server hands this to
+ * the web and checks a machine run's model against it; `--model` by hand
+ * takes any plain id. Ids as each agent's own flag takes them, matching the
+ * rows in apps/api utils/pricing.ts. Update here when a provider ships one.
+ */
+export const AGENT_MODELS: Partial<Record<IssueAgent, ReadonlyArray<{ id: string; label: string }>>> = {
+  claude: [
+    { id: 'claude-opus-5-5', label: 'Opus 5.5' },
+    { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+    { id: 'claude-haiku-5-5', label: 'Haiku 5.5' },
+    { id: 'claude-fable-5-2', label: 'Fable 5.2' },
+  ],
+  codex: [
+    { id: 'gpt-6.1', label: 'GPT-6.1 Sol' },
+    { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
+    { id: 'gpt-6-astra', label: 'GPT-6 Astra' },
+  ],
+  // Gemini CLI only runs ids in its own VALID_GEMINI_MODELS (packages/core
+  // config/models.js; checked in 0.61.0, 2026-11-16): no Gemini 4 there yet —
+  // that is Antigravity's (`gemini-4-argon-*`).
+  gemini: [
+    { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro (preview)' },
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+    { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
+    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite' },
+  ],
+  // Ids from `cursor-agent --list-models`, `copilot help config` and `agy
+  // models` (2026-11-16). Each account sees its own list; a model a plan
+  // lacks is refused by the agent at start, with its own message.
+  cursor: [
+    { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5' },
+    { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5' },
+    { id: 'gpt-5.6-sol-medium', label: 'GPT-5.6 Sol' },
+    { id: 'gemini-4-argon-medium', label: 'Gemini 4 Argon' },
+    { id: 'composer-2.5', label: 'Composer 2.5' },
+    { id: 'grok-4.7-medium', label: 'Grok 4.7' },
+  ],
+  copilot: [
+    { id: 'claude-opus-5.5', label: 'Claude Opus 5.5' },
+    { id: 'claude-sonnet-5.5', label: 'Claude Sonnet 5.5' },
+    { id: 'claude-haiku-5.5', label: 'Claude Haiku 5.5' },
+    { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol' },
+    { id: 'gpt-6-astra', label: 'GPT-6 Astra' },
+    { id: 'gemini-4-argon', label: 'Gemini 4 Argon' },
+  ],
+  antigravity: [
+    { id: 'gemini-4-argon-medium', label: 'Gemini 4 Argon' },
+    { id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen' },
+    { id: 'gemini-3.8-flash-medium', label: 'Gemini 3.8 Flash' },
+    { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5' },
+    { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5' },
+  ],
+};
+
+/** Is `model` one the Start dialog offers for `agent`? Pure. */
+export function isOfferedModel(agent: string, model: string): boolean {
+  return !!AGENT_MODELS[agent as IssueAgent]?.some((m) => m.id === model);
+}
+
+/**
+ * argv with the model flag right after the binary (after `exec` for `codex
+ * exec`, whose own options come after the subcommand). No model, or an agent
+ * without a model flag: argv unchanged. Pure.
+ */
+export function withModel(argv: string[] | null, agent: IssueAgent, model?: string | null): string[] | null {
+  const flag = MODEL_FLAG[agent];
+  if (!argv || !model || !flag) return argv;
+  const at = argv[0] === 'codex' && argv[1] === 'exec' ? 2 : 1;
+  return [...argv.slice(0, at), flag, model, ...argv.slice(at)];
 }
 
 /** Agents whose headless mode can go on with an earlier session: `claude -p --resume`, `codex exec resume`. */
@@ -331,7 +448,10 @@ export function parsePreflight(raw: string | null | undefined): { ready: boolean
  * blanket bypass: edit files and, where the agent can be scoped to it, run
  * git so it can commit. `gitDir` is the repo's common .git (a linked
  * worktree commits into it, outside the worktree). Null for `print`.
- *   claude -p --permission-mode auto      the safety classifier decides each tool call
+ *   claude -p --permission-mode auto      the safety classifier decides each tool call;
+ *                                         a Claude Code too old for `auto` gets
+ *     --permission-mode acceptEdits --allowedTools Bash(git:*)
+ *                                         edits and git, like Copilot (claudeAutoMode: false)
  *   codex exec -s workspace-write         sandboxed; --add-dir lets it write .git
  *   gemini -p --approval-mode auto_edit   edits only: it leaves its changes uncommitted
  *     --skip-trust                        headless Gemini refuses a folder it has not
@@ -348,14 +468,23 @@ export function parsePreflight(raw: string | null | undefined): { ready: boolean
  *                                         commands, no network (antigravity-scope.ts);
  *                                         accept-edits alone refuses every command
  */
-export function agentBackgroundArgv(agent: IssueAgent, prompt: string, gitDir: string, opts: { antigravityProject?: string; resumeSessionId?: string | null } = {}): string[] | null {
+export function agentBackgroundArgv(agent: IssueAgent, prompt: string, gitDir: string, opts: { antigravityProject?: string; resumeSessionId?: string | null; model?: string | null; claudeAutoMode?: boolean } = {}): string[] | null {
+  return withModel(backgroundArgvOf(agent, prompt, gitDir, opts), agent, opts.model);
+}
+
+function backgroundArgvOf(agent: IssueAgent, prompt: string, gitDir: string, opts: { antigravityProject?: string; resumeSessionId?: string | null; claudeAutoMode?: boolean }): string[] | null {
   // Resume: the same agent session goes on with `prompt` (the answers), so it
   // keeps what it read and did (RESUMABLE_AGENTS). Same permissions as a new run.
   const resume = opts.resumeSessionId && (RESUMABLE_AGENTS as readonly string[]).includes(agent) ? opts.resumeSessionId : null;
   switch (agent) {
-    case 'claude': return resume
-      ? ['claude', '-p', prompt, '--resume', resume, '--permission-mode', 'auto']
-      : ['claude', '-p', prompt, '--permission-mode', 'auto'];
+    case 'claude': {
+      const perms = opts.claudeAutoMode === false
+        ? ['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(git:*)']
+        : ['--permission-mode', 'auto'];
+      return resume
+        ? ['claude', '-p', prompt, '--resume', resume, ...perms]
+        : ['claude', '-p', prompt, ...perms];
+    }
     case 'codex': return resume
       ? ['codex', 'exec', '-s', 'workspace-write', '--add-dir', gitDir, 'resume', resume, prompt]
       : ['codex', 'exec', '-s', 'workspace-write', '--add-dir', gitDir, prompt];
@@ -400,6 +529,8 @@ export interface IssueLaunchRequest {
   background: boolean;
   /** `--force`: the person saw who is already on the issue and started anyway. */
   force?: boolean;
+  /** `--model`: the model picked in the Start dialog. Absent: the agent's own default. */
+  model?: string;
 }
 
 /** Parse a `getorigin://issue/start` link. Null for anything else, or anything malformed. */
@@ -412,13 +543,15 @@ export function parseIssueLaunchUrl(url: string): IssueLaunchRequest | null {
     if (eq <= 0) continue;
     try { q[part.slice(0, eq)] = decodeURIComponent(part.slice(eq + 1).replace(/\+/g, ' ')); } catch { return null; }
   }
-  const { repo, issue, agent, name, worktree, background, force } = q;
+  const { repo, issue, agent, name, worktree, background, force, model } = q;
   // Everything here reaches a command line: accept only plain ids.
   if (!repo || !/^[A-Za-z0-9_-]{1,64}$/.test(repo)) return null;
   if (!issue || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(issue)) return null;
   if (!isIssueAgent(agent)) return null;
   const repoName = name && /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(name) && name.length <= 200 ? name : null;
-  return { repoId: repo, shortId: issue, agent, repoName, worktree: worktree === '1' || background === '1', background: background === '1', ...(force === '1' ? { force: true } : {}) };
+  // A model reaches the agent's command line: a plain id or nothing (an odd one is dropped, the agent's default runs).
+  const pickedModel = model && AGENT_MODEL_ID.test(model) && MODEL_FLAG[agent] ? model : null;
+  return { repoId: repo, shortId: issue, agent, repoName, worktree: worktree === '1' || background === '1', background: background === '1', ...(force === '1' ? { force: true } : {}), ...(pickedModel ? { model: pickedModel } : {}) };
 }
 
 /**
@@ -482,12 +615,16 @@ export function parseIssueCloudUrl(url: string): IssueCloudRequest | null {
 export const MIN_RACE_AGENTS = 2;
 export const MAX_RACE_AGENTS = 4;
 
-/** The agents a race may take: real ones, each once, 2–4 of them. Null otherwise. */
-export function raceAgents(list: unknown): IssueAgent[] | null {
+/**
+ * The agents a race may take: real ones, each once, 2–4 of them. Null
+ * otherwise. `min` 1: this computer's share of a race whose other arms run on
+ * machine runners (Race agents… in the web), so one agent here is a race too.
+ */
+export function raceAgents(list: unknown, min: number = MIN_RACE_AGENTS): IssueAgent[] | null {
   const raw = Array.isArray(list) ? list : typeof list === 'string' ? list.split(',') : null;
   if (!raw) return null;
   const agents = raw.map((a) => String(a).trim().toLowerCase()).filter(Boolean);
-  if (agents.length < MIN_RACE_AGENTS || agents.length > MAX_RACE_AGENTS) return null;
+  if (agents.length < min || agents.length > MAX_RACE_AGENTS) return null;
   if (new Set(agents).size !== agents.length) return null;
   if (!agents.every((a) => isIssueAgent(a) && a !== 'print')) return null;
   return agents as IssueAgent[];
@@ -496,6 +633,17 @@ export function raceAgents(list: unknown): IssueAgent[] | null {
 /** The branch one agent's arm of a race works on. */
 export function raceArmBranch(branch: string, agent: IssueAgent): string {
   return `${branch}-${agent}`;
+}
+
+/**
+ * The branch of a race arm on a machine runner: `<issue branch>-<agent>-<machine>`,
+ * so it never meets this computer's `<issue branch>-<agent>` arm, nor the same
+ * agent's arm on another runner. The machine part is the hostname, lowercased,
+ * anything else than a-z 0-9 a dash, 24 chars at most.
+ */
+export function raceRunnerArmBranch(branch: string, agent: IssueAgent, machineId: string): string {
+  const machine = machineId.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24).replace(/-+$/, '') || 'runner';
+  return `${branch}-${agent}-${machine}`;
 }
 
 export function issueRaceUrl(repoId: string, shortId: string, agents: IssueAgent[], repoName?: string | null, modes: { force?: boolean } = {}): string {
@@ -527,7 +675,8 @@ export function parseIssueRaceUrl(url: string): IssueRaceRequest | null {
   // Everything here reaches a command line: accept only plain ids.
   if (!repo || !/^[A-Za-z0-9_-]{1,64}$/.test(repo)) return null;
   if (!issue || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(issue)) return null;
-  const list = raceAgents(agents);
+  // One agent: this computer's arm of a race with arms on machine runners.
+  const list = raceAgents(agents, 1);
   if (!list) return null;
   const repoName = name && /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(name) && name.length <= 200 ? name : null;
   return { repoId: repo, shortId: issue, agents: list, repoName, ...(force === '1' ? { force: true } : {}) };
@@ -699,6 +848,207 @@ function clip(s: string, max: number): string {
   return `${s.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
+/** Clip at a word boundary when one is near, so a line never ends "a half-". */
+function clipWords(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max - 1);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,;:—–-]+$/, '')}…`;
+}
+
+/**
+ * Memory text made fit to hand another agent: no fenced code, no markdown
+ * bold, and no one's home directory (`/Users/<name>/…` → `~/…`). A session
+ * that committed nothing is remembered by its last message, which can be a
+ * chat reply with a commit message in a code block and a local path in it.
+ * Used where the summary is written (CLI capture) and again where it is read.
+ */
+export function tidyMemoryText(text: string | null | undefined): string {
+  return (text || '')
+    .replace(/```[\s\S]*?(```|$)/g, ' ')
+    .replace(/\*\*/g, '')
+    .replace(/(?:\/Users|\/home)\/[^/\s`'"]+\//g, '~/')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s`'"]+\\/g, '~\\')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Words that say nothing about which work an issue is: plain English, and the
+// words nearly every session in a repo uses ("repo", "commit", "code", "file").
+// Without the second list, a title like "why get_repo_changesets on
+// code.rhodecode.com takes 9–60 s for a one-commit repo" matched every session
+// that mentioned a repo and a commit — the code map, the dependency scan.
+const MEMORY_STOP = new Set([
+  'the', 'and', 'for', 'with', 'from', 'into', 'onto', 'that', 'this', 'these', 'those', 'when', 'where', 'what', 'which', 'who', 'why', 'how',
+  'not', 'are', 'was', 'were', 'been', 'being', 'its', 'but', 'has', 'have', 'had', 'all', 'any', 'one', 'two', 'out', 'off', 'than', 'then',
+  'there', 'they', 'them', 'their', 'can', 'will', 'would', 'should', 'could', 'does', 'did', 'done', 'still', 'only', 'even', 'also', 'just',
+  'more', 'most', 'less', 'very', 'like', 'same', 'each', 'every', 'some', 'other', 'about', 'over', 'under', 'instead', 'now', 'yet', 'via',
+  'add', 'adds', 'fix', 'fixes', 'use', 'uses', 'make', 'makes', 'find', 'get', 'gets', 'set', 'sets', 'take', 'takes', 'see', 'say', 'says',
+  'show', 'shows', 'new', 'old', 'own', 'way', 'out', 'why',
+  'repo', 'repos', 'repository', 'commit', 'commits', 'code', 'file', 'files', 'session', 'sessions', 'issue', 'issues', 'agent', 'agents',
+  'work', 'run', 'runs', 'test', 'tests', 'page', 'line', 'lines', 'change', 'changes', 'branch', 'com', 'www', 'http', 'https',
+  'src', 'apps', 'api', 'web', 'lib', 'packages', 'index', 'json', 'tsx',
+]);
+
+/**
+ * The words an issue can be found by. An identifier stays whole
+ * (`get_repo_changesets`) and also gives its parts (`changesets`); numbers,
+ * short words and MEMORY_STOP are left out. Pure.
+ */
+export function memoryTerms(text: string | null | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const raw of (text || '').toLowerCase().match(/[a-z0-9]+(?:_[a-z0-9]+)+|[a-z0-9]+/g) || []) {
+    if (raw.includes('_')) out.add(raw);
+    for (const p of raw.split('_')) if (p.length >= 3 && !/^\d+$/.test(p) && !MEMORY_STOP.has(p)) out.add(p);
+  }
+  return out;
+}
+
+/** A session as the memory note records it — the fields the prompt reads. */
+export interface PromptMemorySession {
+  sessionId?: string;
+  agentSlug?: string;
+  endedAt?: string;
+  summary?: string;
+  decisions?: unknown[];
+  filesChanged?: unknown;
+  openTodos?: unknown[];
+}
+
+export interface PromptMemoryInput {
+  sessions: PromptMemorySession[] | null | undefined;
+  /** Decisions of sessions the note no longer holds: { text, sessionId }. */
+  archivedDecisions?: Array<{ text?: unknown; sessionId?: unknown }> | null;
+  title: string;
+  description?: string | null;
+  /** A memory TODO: the session that recorded it. Its record goes first. */
+  sourceSessionId?: string | null;
+  limit?: number;
+}
+
+const memText = (d: unknown): string => (typeof d === 'string' ? d : typeof (d as any)?.text === 'string' ? (d as any).text : '');
+const memFiles = (f: unknown): string[] => (Array.isArray(f) ? f.filter((x): x is string => typeof x === 'string') : []);
+
+function touchesPath(files: string[], wanted: string[]): boolean {
+  return wanted.length > 0 && files.some((f) => wanted.some((w) => f === w || f.endsWith(w) || w.endsWith(f)));
+}
+
+/**
+ * The words of an issue that are rare in this repo's memory: in at most a
+ * tenth of its sessions (two, in a small repo). A session or a search hit is
+ * about the issue only when it shares one of these. Pure.
+ */
+export function rareIssueTerms(sessions: PromptMemorySession[] | null | undefined, title: string, description?: string | null): Set<string> {
+  const list = (sessions || []).filter((s) => s && typeof s === 'object');
+  const terms = memoryTerms(`${title}\n${description || ''}`);
+  const cut = Math.max(2, Math.ceil(list.length * 0.1));
+  const docs = list.map(sessionTerms);
+  const rare = new Set<string>();
+  for (const t of terms) {
+    const df = docs.filter((d) => d.has(t)).length;
+    if (df > 0 && df <= cut) rare.add(t);
+  }
+  return rare;
+}
+
+function sessionTerms(s: PromptMemorySession): Set<string> {
+  return memoryTerms([s.summary || '', ...(s.decisions || []).map(memText), ...(s.openTodos || []).map(memText), ...memFiles(s.filesChanged)].join(' '));
+}
+
+/**
+ * The lines of repo memory that bear on an issue, most relevant first — the
+ * CLI and the server both pick them here, from the same note.
+ *
+ *  1. A memory TODO's own session: what it was doing when it wrote the TODO
+ *     down. Aged out of the note, its archived decisions stand in.
+ *  2. Sessions that touched a path the issue names.
+ *  3. Sessions that share a word with the issue that is rare in this repo,
+ *     ranked by how rare (IDF), newest first on a tie.
+ * A decision or open TODO is listed only when it shares such a word itself.
+ */
+export function selectMemoryLines(input: PromptMemoryInput): string[] {
+  const limit = input.limit ?? 12;
+  const sessions = (input.sessions || []).filter((s): s is PromptMemorySession => !!s && typeof s === 'object');
+  const issueText = `${input.title}\n${input.description || ''}`;
+  const paths = mentionedPaths(issueText);
+  const terms = memoryTerms(issueText);
+  const docs = sessions.map(sessionTerms);
+  const n = Math.max(1, sessions.length);
+  const df = new Map<string, number>();
+  for (const t of terms) df.set(t, docs.filter((d) => d.has(t)).length);
+  const rareCut = Math.max(2, Math.ceil(sessions.length * 0.1));
+  const rare = new Set([...terms].filter((t) => (df.get(t) || 0) > 0 && (df.get(t) || 0) <= rareCut));
+  const issueKey = issueText.replace(/\s+/g, ' ').trim().toLowerCase();
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (l: string) => {
+    const line = tidyMemoryText(l);
+    const k = line.toLowerCase();
+    if (!line || seen.has(k)) return;
+    seen.add(k);
+    out.push(line);
+  };
+  const short = (id: string | undefined) => (id || '').slice(0, 8);
+  const sharesRare = (text: string) => { for (const t of memoryTerms(text)) if (rare.has(t)) return true; return false; };
+  const sessionLine = (s: PromptMemorySession, lead: string) => {
+    if (!s.summary) return;
+    const files = memFiles(s.filesChanged).slice(0, 3);
+    add(`${lead} ${short(s.sessionId)} (${s.agentSlug || 'agent'}${s.endedAt ? `, ${String(s.endedAt).slice(0, 10)}` : ''})${files.length ? ` on ${files.join(', ')}` : ''}: ${tidyMemoryText(s.summary)}`);
+  };
+
+  // 1. The session that recorded the TODO.
+  const src = input.sourceSessionId ? short(input.sourceSessionId) : '';
+  if (src) {
+    const own = sessions.find((s) => short(s.sessionId) === src);
+    if (own) {
+      sessionLine(own, 'Recorded by session');
+      for (const d of (own.decisions || []).slice(0, 3)) { const t = memText(d); if (t) add(`Decision (${src}): ${t}`); }
+    } else {
+      for (const a of (input.archivedDecisions || [])) {
+        if (out.length >= 3) break;
+        if (typeof a?.sessionId === 'string' && short(a.sessionId) === src && typeof a.text === 'string' && a.text.trim()) add(`Decision (${src}, the session that recorded this): ${a.text}`);
+      }
+    }
+  }
+
+  // 2 and 3. Sessions by path, then by rare word.
+  const scored = sessions
+    .map((s, i) => {
+      if (src && short(s.sessionId) === src) return null;
+      const byPath = touchesPath(memFiles(s.filesChanged), paths);
+      let score = 0;
+      for (const t of docs[i]) if (rare.has(t)) score += Math.log(1 + n / (df.get(t) || 1));
+      return byPath || score > 0 ? { s, score: (byPath ? 100 : 0) + score } : null;
+    })
+    .filter((x): x is { s: PromptMemorySession; score: number } => !!x)
+    .sort((a, b) => b.score - a.score || (b.s.endedAt || '').localeCompare(a.s.endedAt || ''));
+
+  // Half the best word score at least: one rare word in passing ("faster")
+  // trailed the real matches with sessions about something else.
+  const best = scored.find((x) => x.score < 100)?.score ?? 0;
+  const kept = scored.filter((x) => x.score >= 100 || x.score >= best * 0.5).slice(0, 5);
+  for (const { s } of kept) {
+    if (out.length >= limit) break;
+    const id = short(s.sessionId);
+    for (const d of (s.decisions || []).map(memText).filter((t) => t && sharesRare(t)).slice(0, 2)) add(`Decision (${id}): ${d}`);
+    // The session's own line only when the session itself is on point — one
+    // matched for an open TODO it carried says nothing else about this issue.
+    if (touchesPath(memFiles(s.filesChanged), paths) || sharesRare(`${s.summary || ''} ${memFiles(s.filesChanged).join(' ')}`)) sessionLine(s, 'Session');
+    for (const t of (s.openTodos || []).map(memText).filter((t) => t && sharesRare(t) && t.replace(/\s+/g, ' ').trim().toLowerCase() !== issueKey).slice(0, 2)) add(`Open TODO from ${id}: ${t}`);
+  }
+  return out.slice(0, limit);
+}
+
+/**
+ * An issue that asks a question rather than for a change — "Find out why…",
+ * "Investigate…". Its result is what the agent found, not a pull request.
+ */
+export function isInvestigation(input: Pick<IssuePromptInput, 'title' | 'type'>): boolean {
+  if (input.type && /^(investigation|spike|research)$/i.test(input.type)) return true;
+  return /^\s*(find out|figure out|work out|look into|investigate|diagnose|research|explain|understand|measure|profile|why\b|check (whether|if|why))/i.test(input.title || '');
+}
+
 /**
  * The prompt handed to the agent: the issue, its acceptance criteria, the
  * slice of repo memory that bears on it, and how to finish. Capped at
@@ -706,7 +1056,7 @@ function clip(s: string, max: number): string {
  * the closing instruction, and memory fills what is left, line by line.
  */
 export function buildIssuePrompt(input: IssuePromptInput): string {
-  const max = Math.max(500, input.maxChars ?? (input.source === 'review' ? REVIEW_FIX_PROMPT_MAX_CHARS : ISSUE_PROMPT_MAX_CHARS));
+  const max = Math.max(500, input.maxChars ?? (BIG_PROMPT_SOURCES.has(input.source ?? '') ? REVIEW_FIX_PROMPT_MAX_CHARS : ISSUE_PROMPT_MAX_CHARS));
   const { body, criteria } = extractAcceptanceCriteria(input.description);
   const title = clip((input.title || '').replace(/\s+/g, ' ').trim(), 300);
   const kind = input.type && input.type !== 'task' ? ` (${input.type})` : '';
@@ -729,9 +1079,13 @@ export function buildIssuePrompt(input: IssuePromptInput): string {
   const fixed = head.join('\n').length + closing.length + qa.length + brief.length + 64;
   const issueBudget = Math.max(200, Math.floor((max - fixed) * 0.7));
   const sections: string[] = [];
-  if (body) sections.push(['', '', 'Details:', clip(body, issueBudget)].join('\n'));
+  // A body that only repeats the title (a memory TODO's text is both) says
+  // nothing more, and under "Details:" it reads as if there were details.
+  const same = (a: string) => a.replace(/\s+/g, ' ').replace(/[\s.…:;!]+$/, '').trim().toLowerCase();
+  const bodyAddsSomething = !!body && same(body) !== same(title);
+  if (bodyAddsSomething) sections.push(['', '', 'Details:', clip(body, issueBudget)].join('\n'));
   if (criteria.length > 0) {
-    const room = Math.max(120, issueBudget - (body ? Math.min(body.length, issueBudget) : 0));
+    const room = Math.max(120, issueBudget - (bodyAddsSomething ? Math.min(body.length, issueBudget) : 0));
     const lines: string[] = [];
     let used = 0;
     for (const c of criteria) {
@@ -753,7 +1107,7 @@ export function buildIssuePrompt(input: IssuePromptInput): string {
     let room = max - text.length - closing.length - header.length;
     const kept: string[] = [];
     for (const line of memory) {
-      const entry = `\n- ${clip(line, 400)}`;
+      const entry = `\n- ${clipWords(line, 400)}`;
       if (entry.length > room) break;
       kept.push(entry);
       room -= entry.length;

@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "revision": {
+    "vcs": "hg",
+    "id": "4f9c2b7e1d0a3c5b6e8f7a9d2c1b0e3f4a5d6c7b"
+  },
+  "attribution_level": "line",
+  "recorded_at": "2026-11-24T10:00:00Z",
+  "producer": {
+    "name": "origin-cli",
+    "version": "0.20261124.1200"
+  },
+  "contributions": [
+    {
+      "evidence": "session_capture",
+      "agent": {
+        "id": "claude-code"
+      },
+      "model": {
+        "id": "claude-opus-4-6"
+      },
+      "session": {
+        "id": "8b1f3c2e-5d4a-4e6f-9a7b-0c1d2e3f4a5b",
+        "started_at": "2026-11-24T09:00:00Z",
+        "duration_ms": 3600000
+      },
+      "files": [
+        {
+          "path": "src/upload/retry.py",
+          "ranges": [
+            {
+              "start_line": 4,
+              "end_line": 5
+            },
+            {
+              "start_line": 12,
+              "end_line": 12
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

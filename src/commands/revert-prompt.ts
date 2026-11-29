@@ -39,11 +39,11 @@ export interface RevertResult {
   pushed?: boolean;
 }
 
-type Git = (args: string[], env?: Record<string, string>) => { ok: boolean; out: string; err: string };
+type Git = (args: string[], env?: Record<string, string>, timeoutMs?: number) => { ok: boolean; out: string; err: string };
 
 function makeGit(cwd: string): Git {
-  return (args, env) => {
-    const r = gitDetailed(args, { cwd, timeoutMs: 60_000, ...(env && { env: { ...process.env, ...env } as Record<string, string> }) });
+  return (args, env, timeoutMs = 60_000) => {
+    const r = gitDetailed(args, { cwd, timeoutMs, ...(env && { env: { ...process.env, ...env } as Record<string, string> }) });
     return { ok: r.status === 0, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
   };
 }
@@ -119,6 +119,78 @@ export function buildRevertCommit(repo: string, patch: RevertPatch, opts: { base
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
   }
+}
+
+/**
+ * The revert as a runner does it, for "Switch off" on the dashboard (the
+ * server's revert runs): build the commit, push it to the host as the revert
+ * branch, and leave no branch behind in the checkout.
+ *
+ * Unlike the command, it may be asked twice for the same prompt — a retry
+ * after a failure, or after main moved — so a leftover local branch is
+ * dropped, a branch on the host that already is this revert counts as pushed,
+ * and an out-of-date one is replaced. That replacement is a forced push, and
+ * it is only ever made to Origin's own `revert/…` branch, guarded by the sha
+ * the host had a moment ago. Main is never pushed to.
+ */
+export function revertForRunner(repo: string, patch: RevertPatch): RevertResult {
+  const git = makeGit(repo);
+  const branch = patch.branchName;
+  if (!/^revert\/[A-Za-z0-9._-]+$/.test(branch)) return { ok: false, message: `"${branch}" is not a revert branch.` };
+  if (!git(['rev-parse', '--git-dir']).ok) return { ok: false, message: 'Not inside a git repository.' };
+  // A fetch that fails ends it here: a revert built on a stale main could
+  // miss later work, and every later step would wait on the same dead host.
+  const fetched = git(['fetch', '--quiet', 'origin']);
+  if (!fetched.ok) return { ok: false, message: `Could not reach the host to fetch the default branch: ${gitSaid(fetched.err)}` };
+  const ref = `refs/heads/${branch}`;
+  const hasLocal = () => git(['rev-parse', '--verify', '--quiet', ref]).ok;
+  const dropLocal = () => { if (hasLocal()) git(['update-ref', '-d', ref]); };
+  if (hasLocal()) {
+    // Checked out somewhere: someone is working on it. Otherwise it is a leftover of an earlier try.
+    const checkedOut = git(['worktree', 'list', '--porcelain']).out.split('\n').includes(`branch ${ref}`);
+    if (checkedOut) return { ok: false, message: `The branch ${branch} is checked out in a worktree on this machine, so the runner left it alone.` };
+    dropLocal();
+  }
+
+  const built = buildRevertCommit(repo, patch, { fetch: false });
+  if (!built.ok || !built.commitSha) return built;
+  try {
+    const onHost = git(['ls-remote', 'origin', ref]);
+    if (!onHost.ok) return { ...built, ok: false, pushed: false, message: `The push failed: ${gitSaid(onHost.err)}` };
+    // ls-remote matches the tail of a ref name: take the line for exactly this ref.
+    const hostSha = onHost.out.split('\n').map((l) => l.split(/\s+/)).find((p) => p[1] === ref)?.[0] || null;
+    if (hostSha) {
+      if (!git(['fetch', '--quiet', 'origin', ref]).ok || !git(['cat-file', '-e', `${hostSha}^{commit}`]).ok) {
+        return { ...built, ok: false, pushed: false, message: `The push failed: could not read ${branch} from the host.` };
+      }
+      // The same revert on the same base is already there: nothing to push.
+      const same = git(['rev-parse', `${hostSha}^{tree}`]).out === git(['rev-parse', `${built.commitSha}^{tree}`]).out
+        && git(['rev-parse', `${hostSha}^`]).out === git(['rev-parse', `${built.commitSha}^`]).out;
+      if (same) return { ...built, commitSha: hostSha, pushed: true, message: `${branch} on the host already is this revert.` };
+      // Replaced only when it is Origin's own revert of this prompt and nothing
+      // else: one commit carrying our trailer, sitting on the default branch.
+      // Anything a person pushed on top of it is theirs and stays.
+      const trailer = `Origin-Revert: ${patch.sessionId} | turn ${patch.promptIndex + 1}`;
+      const ours = git(['log', '-1', '--format=%B', hostSha]).out.split('\n').includes(trailer)
+        && !!built.base && git(['merge-base', '--is-ancestor', `${hostSha}^`, built.base]).ok;
+      if (!ours) {
+        return { ...built, ok: false, pushed: false, message: `The branch ${branch} on the host has other commits, so it was not replaced. Merge or close its pull request, or delete the branch there, then switch off again.` };
+      }
+    }
+    // The same hooks and the same time as the push `origin revert-prompt` makes.
+    const pushed = git(['push', '--quiet', ...(hostSha ? [`--force-with-lease=${ref}:${hostSha}`] : []), 'origin', `${built.commitSha}:${ref}`], undefined, 120_000);
+    if (!pushed.ok) return { ...built, ok: false, pushed: false, message: `The push failed: ${gitSaid(pushed.err)}` };
+    return { ...built, pushed: true };
+  } finally {
+    dropLocal();
+  }
+}
+
+/** What git itself said went wrong: its last `fatal:` / `error:` line, else its last line — a hook's chatter comes first. */
+function gitSaid(stderr: string): string {
+  const lines = stderr.split('\n').map((l) => l.trim()).filter(Boolean);
+  const said = [...lines].reverse().find((l) => /^(fatal|error|remote: error|! \[)/i.test(l)) ?? lines[lines.length - 1];
+  return (said || 'git gave no reason').slice(0, 300);
 }
 
 export interface RevertPromptOptions { base?: string; branch?: string; push?: boolean }

@@ -34,6 +34,9 @@ describe('raceAgents / race links', () => {
     expect(raceAgents('claude,print')).toBeNull();
     expect(raceAgents('claude,codex,gemini,cursor,copilot')).toBeNull();
     expect(raceAgents('claude,rm -rf')).toBeNull();
+    // One: this computer's arm of a race with arms on machine runners.
+    expect(raceAgents('claude', 1)).toEqual(['claude']);
+    expect(raceAgents('', 1)).toBeNull();
   });
 
   it('a race link round-trips, and is not a start link (an older CLI refuses it instead of running one agent)', () => {
@@ -41,7 +44,9 @@ describe('raceAgents / race links', () => {
     expect(url).toBe('getorigin://issue/race?repo=repo_1&issue=ISS-7&agents=claude,codex&name=acme%2Fapp&force=1');
     expect(parseIssueRaceUrl(url)).toEqual({ repoId: 'repo_1', shortId: 'ISS-7', agents: ['claude', 'codex'], repoName: 'acme/app', force: true });
     expect(parseIssueLaunchUrl(url)).toBeNull();
-    expect(parseIssueRaceUrl('getorigin://issue/race?repo=r&issue=ISS-7&agents=claude')).toBeNull();
+    // One agent: this computer's arm beside arms on machine runners.
+    expect(parseIssueRaceUrl('getorigin://issue/race?repo=r&issue=ISS-7&agents=claude')).toMatchObject({ agents: ['claude'] });
+    expect(parseIssueRaceUrl('getorigin://issue/race?repo=r&issue=ISS-7&agents=')).toBeNull();
     expect(parseIssueRaceUrl('getorigin://issue/race?repo=r;x&issue=ISS-7&agents=claude,codex')).toBeNull();
     expect(raceArmBranch('issue/ISS-7-retry', 'codex')).toBe('issue/ISS-7-retry-codex');
   });
@@ -86,8 +91,16 @@ describe('origin issue race', () => {
 
   it('refuses a bad --agents list', async () => {
     const errs: string[] = [];
-    expect(await issueRaceCommand('ISS-7', { agents: 'claude' }, { log: () => {}, error: (l) => errs.push(l) }, fakeStart([]))).toBeNull();
+    expect(await issueRaceCommand('ISS-7', { agents: 'claude,claude' }, { log: () => {}, error: (l) => errs.push(l) }, fakeStart([]))).toBeNull();
     expect(process.exitCode).toBe(2);
-    expect(errs.join()).toContain('2–4 different agents');
+    expect(errs.join()).toContain('1–4 different agents');
+  });
+
+  it('one agent is this computer\'s arm of a race: on its own race branch, checking who is on the issue', async () => {
+    const calls: any[] = [];
+    const arms = await issueRaceCommand('ISS-7', { agents: 'claude', force: true },
+      { env: { PATH: binsFor(['claude']) }, platform: 'darwin', log: () => {}, error: () => {} }, fakeStart(calls));
+    expect(calls.map((c) => [c.agent, c.branchSuffix, c.background, c.force])).toEqual([['claude', 'claude', true, true]]);
+    expect(arms!.map((a) => [a.agent, a.started])).toEqual([['claude', true]]);
   });
 });

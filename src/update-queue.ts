@@ -41,7 +41,7 @@ import { CLIENT_CAPABILITIES } from './client-capabilities.js';
 import { DEFAULT_FETCH_TIMEOUT_MS, timeoutForPayload, wireBytes } from './fetch-timeout.js';
 import { fitSessionUpdateForServer } from './session-update-size.js';
 
-export type QueueKind = 'updateSession' | 'endSession' | 'ingestCommits';
+export type QueueKind = 'updateSession' | 'endSession' | 'ingestCommits' | 'publishRevision';
 
 export interface QueueEntry {
   v: 1;
@@ -213,6 +213,9 @@ async function replayEntry(entry: QueueEntry, updateTimeoutMs: number): Promise<
   const payloadCapabilities = Array.isArray(entry.capabilities) ? entry.capabilities.filter((c) => typeof c === 'string') : [];
   if (entry.kind === 'updateSession') {
     await api.updateSession(entry.sessionId, entry.payload, { timeoutMs: updateTimeoutMs, payloadCapabilities });
+  } else if (entry.kind === 'publishRevision') {
+    // OR-51: a Mercurial changeset's record (hg-attribution.ts).
+    await api.publishRevisionAttribution(entry.payload);
   } else if (entry.kind === 'ingestCommits') {
     // Replayed with the backfill timeout, not the hook default: this payload
     // carries a per-commit patch, and the 8s default is what dropped it in the

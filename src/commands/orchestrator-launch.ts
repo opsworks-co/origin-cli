@@ -11,7 +11,7 @@
 // --repo-id: the run's repo. The same fullName can be a repo row in two
 // workspaces, and the checkout routes to only one of them (2026-10-29: a run
 // on another workspace's opsworks-co/origin found "no issue" in Origin HQ's).
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 
 export interface ClaimedOrchestratorRun {
   id: string;
@@ -43,6 +43,64 @@ export function launchArgv(run: ClaimedOrchestratorRun, self: [string, string]):
 /** Runs the launch in `cwd`; resolves with whether it exited 0 and the tail of its output. */
 export function launchOrchestratorRun(run: ClaimedOrchestratorRun, cwd: string, self: [string, string], env: NodeJS.ProcessEnv = process.env, timeoutMs = LAUNCH_TIMEOUT_MS): Promise<LaunchResult> {
   const [bin, args] = launchArgv(run, self);
+  return spawnLaunch(bin, args, cwd, env, timeoutMs);
+}
+
+/**
+ * An issue run the Start menu queued for this machine (apps/api
+ * services/issue-run-queue.ts): launched like the orchestrator's, plus
+ * --run-id so `issue start` reports that queued run instead of a new one.
+ * --force: the person saw who else is on the issue before pressing Start.
+ */
+export interface ClaimedIssueRun {
+  id: string;
+  repoId: string;
+  repoFullName: string;
+  shortId: string;
+  agent: string;
+  /** One arm of a race (Race agents… in the web): the branch it works on, beside the other arms. */
+  branch?: string;
+  raceArm?: boolean;
+  /** The model picked in the Start dialog (`--model`); absent = the agent's own default. */
+  model?: string;
+  /** Who started the run; an older server leaves it out. */
+  author?: { name: string; email: string };
+}
+
+/** Is `key` set in git config for `cwd` (repo, global or system)? */
+function gitConfigSet(cwd: string, key: string, env: NodeJS.ProcessEnv): boolean {
+  const r = spawnSync('git', ['config', '--get', key], { cwd, env, encoding: 'utf-8', windowsHide: true });
+  return !r.error && r.status === 0 && r.stdout.trim().length > 0;
+}
+
+/**
+ * The run commits as the person who started it when the checkout has no git
+ * identity of its own. A repo added to a runner through Add repos is a fresh
+ * clone with no user.name/user.email, and on a box with no global identity the
+ * agent's commit fails ("Author identity unknown") and the run ends with
+ * nothing pushed (rct-1, 2026-11-22). An identity the box already has wins.
+ */
+export function runIdentityEnv(run: ClaimedIssueRun, cwd: string, env: NodeJS.ProcessEnv, isSet: (key: string) => boolean = (k) => gitConfigSet(cwd, k, env)): NodeJS.ProcessEnv {
+  const a = run.author;
+  if (!a || !a.email) return env;
+  const out: NodeJS.ProcessEnv = { ...env };
+  const name = a.name || a.email;
+  if (!env.GIT_AUTHOR_NAME && !env.GIT_COMMITTER_NAME && !isSet('user.name')) { out.GIT_AUTHOR_NAME = name; out.GIT_COMMITTER_NAME = name; }
+  if (!env.GIT_AUTHOR_EMAIL && !env.GIT_COMMITTER_EMAIL && !isSet('user.email')) { out.GIT_AUTHOR_EMAIL = a.email; out.GIT_COMMITTER_EMAIL = a.email; }
+  return out;
+}
+
+export function issueRunArgv(run: ClaimedIssueRun, self: [string, string]): [string, string[]] {
+  const arm = run.raceArm && typeof run.branch === 'string' && run.branch ? ['--branch', run.branch, '--race-arm'] : [];
+  return [self[0], [self[1], 'issue', 'start', run.shortId, '--agent', run.agent, '--background', '--force', '--repo-id', run.repoId, '--run-id', run.id, ...(typeof run.model === 'string' && run.model ? ['--model', run.model] : []), ...arm]];
+}
+
+export function launchIssueRun(run: ClaimedIssueRun, cwd: string, self: [string, string], env: NodeJS.ProcessEnv = process.env, timeoutMs = LAUNCH_TIMEOUT_MS): Promise<LaunchResult> {
+  const [bin, args] = issueRunArgv(run, self);
+  return spawnLaunch(bin, args, cwd, runIdentityEnv(run, cwd, env), timeoutMs);
+}
+
+function spawnLaunch(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<LaunchResult> {
   return new Promise((resolve) => {
     let out = '';
     const keep = (b: Buffer) => { out = (out + b.toString('utf-8')).slice(-OUTPUT_KEEP); };

@@ -55,6 +55,7 @@ import { promptHistoryPayload } from '../../prompt-history-payload.js';
 import { redactSecrets } from '../../redaction.js';
 import { clipMappingsToPromptHistory, closeTurn, turnThisStopCloses, discoverGitRoot, getBranch, getCanonicalRepoPath, getGitRoot, getHeadSha, getWorkingGitRoot, homePromptIndexByText, movePromptIdentities, reconcilePromptHistoryPlaced, samePromptText, saveSessionState, stampCaptured } from '../../session-state.js';
 import type { SessionState } from '../../session-state.js';
+import { isProvisionalSessionId, resolveSessionBranch } from '../../session-state.js';
 import type { ParsedTranscript } from '../../transcript.js';
 import { samePath, shellWindowTarget } from '../../session-worktree.js';
 import { regionBytes, splitChangedRegions, trimToChangedRegion } from '../../shell-write-capture.js';
@@ -68,6 +69,7 @@ import { giveAbsorbedPromptsTheirTurns } from '../../absorbed-prompt-turn.js';
 import { filesWrittenDuring } from '../../write-journal.js';
 import { createSnapshot } from '../snapshot.js';
 import { notifyTurnFinishedOnDesktop } from '../../agent-notify.js';
+import { sessionLinkLine } from '../../session-link-line.js';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
@@ -4211,6 +4213,9 @@ export async function handleStop(input: Record<string, any>, agentSlug?: string)
       headBefore: state.headShaAtLastStop || state.headShaAtStart,
       headAfter: gitCapture.headAfter,
     });
+    // The turn's starting HEAD, read before advanceTurnBaselines moves it; the
+    // session-link line at the end of this Stop needs it.
+    const linkHeadBefore = state.headShaAtLastStop || state.headShaAtStart;
     // Phase: advanceTurnBaselines.
     advanceTurnBaselines({ state, gitCapture });
     // The running turn is finished. Closing it here — rather than letting the
@@ -4245,6 +4250,34 @@ export async function handleStop(input: Record<string, any>, agentSlug?: string)
     state.lastTurnClosedAt = Date.now();
     // Phase: persistCompletedMappings.
     persistCompletedMappings({ promptMappings, state });
+    // One line in the agent's terminal with where to read this turn's work.
+    // Decided here, once the turn's mapping is final, and written at the very
+    // end, once the capture has been sent.
+    //
+    // "Did this turn change a file" is read from the turn's own mapping as
+    // well as the transcript: `filesChanged` comes from the transcript parser,
+    // which sees none of Codex's edits (a real Codex turn that created a file
+    // had 0 there and the line stayed silent), while the mapping is built from
+    // the write journal and the turn window for every agent.
+    const closedMapping = promptMappings.find((pm) => pm.promptIndex === closingTurn) as
+      { filesChanged?: string[]; chatOnly?: boolean } | undefined;
+    const turnFiles = closedMapping && !closedMapping.chatOnly ? (closedMapping.filesChanged?.length ?? 0) : 0;
+    const linkLine = sessionLinkLine({
+      agentSlug,
+      enabled: config?.sessionLink,
+      connected,
+      sessionId: state.sessionId,
+      provisional: isProvisionalSessionId(state.sessionId),
+      apiUrl: config?.apiUrl,
+      filesChanged: Math.max(filesChanged.length, turnFiles),
+      headBefore: linkHeadBefore,
+      headAfter: gitCapture.headAfter,
+      // The session's own branch: repoPath is the MAIN checkout for a linked
+      // worktree, whose branch is not the one this turn committed on.
+      branch: resolveSessionBranch(state, hookCwd),
+      alreadyShown: state.sessionLinkShown === true,
+    });
+    if (linkLine?.markShown) state.sessionLinkShown = true;
     state.stopReuse = nextStopReuseMark(state as any, {
       head: getHeadSha(state.repoPath || hookCwd), closedLocal: closingTurn, reused: reusedSettledTurns, now: Date.now(),
     });
@@ -4264,6 +4297,10 @@ export async function handleStop(input: Record<string, any>, agentSlug?: string)
       const { pickUpUnseenCommits } = await import('../../reflog-pickup.js');
       await pickUpUnseenCommits(state.repoPath || hookCwd, { budgetMs: 2_000 });
     } catch { /* best-effort */ }
+    if (linkLine) {
+      debugLog('stop', 'session link line', { text: linkLine.text });
+      process.stdout.write(linkLine.payload + '\n');
+    }
   } catch (err: any) {
     debugLog('stop', 'ERROR', { message: err.message, stack: err.stack });
     process.stderr.write(`[origin] stop error: ${err.message}\n`);

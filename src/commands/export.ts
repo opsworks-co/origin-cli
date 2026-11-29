@@ -130,6 +130,59 @@ function failRangeExport(message: string): void {
  * unless the whole range was read without a Git error; warnings are printed
  * only then, so a failed run never reports a partial success.
  */
+/** The Mercurial twin of exportRangeCommand: same options, output and exit codes. */
+async function exportHgRangeCommand(range: string, opts: ExportOptions): Promise<void> {
+  const format = (opts.format || 'json').toLowerCase();
+  if (format !== 'json') {
+    failRangeExport(`--format ${opts.format} cannot be used with a range; a range exports JSON attribution records only.`);
+    return;
+  }
+  const incompatible = (['limit', 'model', 'session'] as const).filter((k) => opts[k] !== undefined);
+  if (incompatible.length > 0) {
+    failRangeExport(`${incompatible.map((k) => `--${k}`).join(', ')} cannot be used with a range.`);
+    return;
+  }
+  const { exportHgAttributionRecords } = await import('../hg-attribution.js');
+  const { loadConfig } = await import('../config.js');
+  let result: AttributionExport;
+  try {
+    result = await exportHgAttributionRecords(process.cwd(), range, { apiUrlFallback: () => loadConfig()?.apiUrl });
+  } catch (err) {
+    if (err instanceof AttributionExportError) {
+      failRangeExport(err.message);
+      return;
+    }
+    throw err;
+  }
+  writeRangeResult(result, opts);
+}
+
+async function exportSvnRangeCommand(range: string, opts: ExportOptions): Promise<void> {
+  const format = (opts.format || 'json').toLowerCase();
+  if (format !== 'json') {
+    failRangeExport(`--format ${opts.format} cannot be used with a range; a range exports JSON attribution records only.`);
+    return;
+  }
+  const incompatible = (['limit', 'model', 'session'] as const).filter((k) => opts[k] !== undefined);
+  if (incompatible.length > 0) {
+    failRangeExport(`${incompatible.map((k) => `--${k}`).join(', ')} cannot be used with a range.`);
+    return;
+  }
+  const { exportSvnAttributionRecords } = await import('../svn-attribution.js');
+  const { loadConfig } = await import('../config.js');
+  let result: AttributionExport;
+  try {
+    result = await exportSvnAttributionRecords(process.cwd(), range, { apiUrlFallback: () => loadConfig()?.apiUrl });
+  } catch (err) {
+    if (err instanceof AttributionExportError) {
+      failRangeExport(err.message);
+      return;
+    }
+    throw err;
+  }
+  writeRangeResult(result, opts);
+}
+
 function exportRangeCommand(range: string, opts: ExportOptions): void {
   const format = (opts.format || 'json').toLowerCase();
   if (format !== 'json') {
@@ -153,6 +206,11 @@ function exportRangeCommand(range: string, opts: ExportOptions): void {
     throw err;
   }
 
+  writeRangeResult(result, opts);
+}
+
+/** Strict/skip handling and output of a range export, shared by Git and Mercurial. */
+function writeRangeResult(result: AttributionExport, opts: ExportOptions): void {
   if (opts.strict && result.skipped.length > 0) {
     for (const s of result.skipped) console.error(chalk.red(`Error: unusable attribution for ${s.sha}: ${s.message}`));
     failRangeExport(`--strict: ${result.skipped.length} unusable attribution record${result.skipped.length !== 1 ? 's' : ''}; nothing was exported.`);
@@ -205,8 +263,59 @@ function exportLineClaimsCommand(commit: string | undefined, opts: ExportOptions
   process.stdout.write(output);
 }
 
+/**
+ * `origin export --format=line-claims -- <revision>` in a Mercurial repository
+ * or a server-side Subversion repository (OR-70): the same document and the
+ * same stdout/stderr contract as the Git command, but NOT offline — one read
+ * of the source records from Origin with the RhodeCode read grant.
+ */
+async function exportVcsLineClaimsCommand(vcs: 'hg' | 'svn', root: string, revision: string | undefined, opts: ExportOptions): Promise<void> {
+  const incompatible = (['output', 'limit', 'model', 'session', 'strict'] as const).filter((k) => opts[k] !== undefined);
+  if (incompatible.length > 0) {
+    failRangeExport(`${incompatible.map((k) => `--${k}`).join(', ')} cannot be used with --format=line-claims.`);
+    return;
+  }
+  if (revision === undefined) {
+    failRangeExport('--format=line-claims needs one full revision id: origin export --format=line-claims -- <revision>.');
+    return;
+  }
+  const { exportVcsLineClaims } = await import('../vcs-line-claims-export.js');
+  const { loadConfig } = await import('../config.js');
+  let output: string;
+  try {
+    output = (await exportVcsLineClaims(vcs, root, revision, {
+      maxPaths: parseMaxPaths(opts.maxPaths), apiUrlFallback: () => loadConfig()?.apiUrl,
+    })).output;
+  } catch (err) {
+    if (err instanceof LineClaimsExportError) {
+      failRangeExport(err.message);
+      return;
+    }
+    throw err;
+  }
+  process.stdout.write(output);
+}
+
 export async function exportCommand(range: string | undefined, opts?: ExportOptions) {
   if ((opts?.format ?? '').toLowerCase() === 'line-claims') {
+    // OR-70: Mercurial, and a Subversion repository on the server, read their
+    // source records from Origin (vcs-line-claims-export.ts). A working copy
+    // has none: RhodeCode always runs this on the server.
+    const { findHgRoot } = await import('../hg-attribution.js');
+    const hgRoot = findHgRoot(process.cwd());
+    if (hgRoot) {
+      await exportVcsLineClaimsCommand('hg', hgRoot, range, opts ?? {});
+      return;
+    }
+    const { findSvnWorkingCopy, isSvnServerRepo } = await import('../svn-attribution.js');
+    if (isSvnServerRepo(process.cwd())) {
+      await exportVcsLineClaimsCommand('svn', process.cwd(), range, opts ?? {});
+      return;
+    }
+    if (findSvnWorkingCopy(process.cwd())) {
+      failRangeExport('Subversion line claims are read through RhodeCode on the server: a working copy has no records to export.');
+      return;
+    }
     exportLineClaimsCommand(range, opts ?? {});
     return;
   }
@@ -215,6 +324,24 @@ export async function exportCommand(range: string | undefined, opts?: ExportOpti
     return;
   }
   if (range !== undefined) {
+    // OR-51: a Mercurial repository's records live in Origin, read with a
+    // RhodeCode read grant. A Git repository takes the path below unchanged.
+    const { findHgRoot } = await import('../hg-attribution.js');
+    if (findHgRoot(process.cwd())) {
+      await exportHgRangeCommand(range, opts ?? {});
+      return;
+    }
+    // OR-52: the same for a Subversion repository on the server (FSFS). A
+    // working copy has no records of its own: they are read on the server.
+    const { findSvnWorkingCopy, isSvnServerRepo } = await import('../svn-attribution.js');
+    if (isSvnServerRepo(process.cwd())) {
+      await exportSvnRangeCommand(range, opts ?? {});
+      return;
+    }
+    if (findSvnWorkingCopy(process.cwd())) {
+      failRangeExport('Subversion attribution is read through RhodeCode on the server: a working copy has no records to export.');
+      return;
+    }
     exportRangeCommand(range, opts ?? {});
     return;
   }

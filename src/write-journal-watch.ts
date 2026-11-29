@@ -25,6 +25,8 @@ export const JOURNAL_MAX_RECORDS = 20_000;
 /** Collapse repeated writes to one file; editors and compilers fire in bursts. */
 export const DEBOUNCE_MS = 250;
 
+const VCS_METADATA_DIRS = ['.git', '.hg', '.svn'] as const;
+
 /**
  * Paths never worth recording.
  *
@@ -36,7 +38,12 @@ export const DEBOUNCE_MS = 250;
 export function isJournalIgnored(relPath: string): boolean {
   if (!relPath) return true;
   const p = relPath.replace(/\\/g, '/');
-  if (p === '.git' || p.startsWith('.git/') || p.includes('/.git/')) return true;
+  // Mercurial and SVN metadata dirs churn the same way on every hg/svn command
+  // (dirstate, store, cache, wc.db). Only the directories — `.hgignore`,
+  // `.hgtags`, `.hgsub` are project files and stay journalled.
+  for (const dir of VCS_METADATA_DIRS) {
+    if (p === dir || p.startsWith(`${dir}/`) || p.endsWith(`/${dir}`) || p.includes(`/${dir}/`)) return true;
+  }
   if (isOriginAutoManagedPath(p)) return true;
   if (shouldIgnoreFile(p)) return true;
   if (isAtomicWriteTemp(p)) return true;

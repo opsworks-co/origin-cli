@@ -19,7 +19,7 @@ export interface OriginConfig {
   commitLinking?: 'always' | 'prompt' | 'never';
   pushStrategy?: 'auto' | 'prompt' | 'false' | 'always';
   telemetry?: boolean;
-  autoUpdate?: boolean;         // false silences the "Update available" notice (default: on)
+  autoUpdate?: boolean;         // false silences the "Update available" notice and stops a runner upgrading itself (default: on)
   secretRedaction?: boolean;
   secretScan?: boolean;        // Pre-commit secret scanning (default: true)
   // Let an agent APPROVE/REJECT/FLAG its own session through the MCP server's
@@ -109,6 +109,10 @@ export interface OriginConfig {
   // leaves new commits on a non-default branch (agent-notify.ts). Local only —
   // no network. `origin config set desktopNotifications true`.
   desktopNotifications?: boolean;
+  // One line in the terminal when an agent's turn leaves work behind, with the
+  // link to read it by prompt (session-link-line.ts). On unless set to false:
+  // `origin config set sessionLink false`.
+  sessionLink?: boolean;
 }
 
 export interface AgentConfig {

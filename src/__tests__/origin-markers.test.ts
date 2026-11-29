@@ -218,3 +218,18 @@ describe('closesFromMarkers', () => {
     expect(closesFromMarkers(undefined, parseOriginMarkers('[Origin: Decision] x — y'))).toEqual([]);
   });
 });
+
+// An Open marker carries its priority at the head of its text; the template
+// line that asks for it is still only placeholders.
+describe('[Origin: Open] priority', () => {
+  it('keeps the priority tag in the TODO text and drops the unfilled template', async () => {
+    const { parseOriginMarkers } = await import('../origin-markers.js');
+    const { buildOriginFrameworkGuidance } = await import('../commands/hooks.js');
+    expect(parseOriginMarkers('[Origin: Open] P2 the retry loop still double-sends on a timeout')?.open)
+      .toEqual(['P2 the retry loop still double-sends on a timeout']);
+    const template = buildOriginFrameworkGuidance().split('\n').filter((l) => /^\s*\[Origin: Open\]/.test(l));
+    expect(template).toHaveLength(1);
+    expect(template[0]).toContain('P1, P2, P3 or P4');
+    expect(parseOriginMarkers(template[0])).toBeUndefined();
+  });
+});

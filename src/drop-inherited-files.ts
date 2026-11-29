@@ -153,6 +153,19 @@ export function withoutFiles(diff: string | null | undefined, drop: Set<string>)
   }).join('');
 }
 
+/**
+ * The row's line counts, from the field that holds its content: `diff` when it
+ * has any, else `uncommittedDiff` — the precedence the turn card renders by and
+ * verify-capture grades by. Never their sum: the hook path stores the combined
+ * text in `diff` and repeats the uncommitted half in `uncommittedDiff`, so a row
+ * carrying both counted every line twice (session 1d908b75 turn 0: one file,
+ * +25/-1 stored, +50/-2 declared after this pass dropped two inherited files).
+ */
+export function rowLineCounts(pm: { diff?: string | null; uncommittedDiff?: string | null }): { added: number; removed: number } {
+  const content = pm.diff && pm.diff.trim() ? pm.diff : (pm.uncommittedDiff || '');
+  return countLines(content);
+}
+
 function countLines(diff: string): { added: number; removed: number } {
   let added = 0;
   let removed = 0;
@@ -227,7 +240,7 @@ export function dropInheritedFilesFromTurns(
       if (Array.isArray(pm.contentUnavailableFiles)) {
         pm.contentUnavailableFiles = pm.contentUnavailableFiles.filter((f) => !drop.has(norm(f)));
       }
-      const { added, removed } = countLines(`${pm.diff}\n${pm.uncommittedDiff || ''}`);
+      const { added, removed } = rowLineCounts(pm);
       pm.linesAdded = added;
       pm.linesRemoved = removed;
       const remaining = (pm.filesChanged as string[]).length;

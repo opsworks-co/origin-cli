@@ -86,6 +86,11 @@ describe('parseReviewResult', () => {
     expect(parseReviewResult(JSON.stringify({ verdict: 'approve', summary: 's', findings: [] }))).not.toHaveProperty('score');
   });
 
+  it('passes a finding\'s plain title through', () => {
+    const r = parseReviewResult(JSON.stringify({ verdict: 'comment', summary: 's', findings: [{ path: 'a.py', line: 3, severity: 'low', title: 'default_dispatch_ref not guarded', plainTitle: 'Read-only users can get an error page', detail: 'd', failureScenario: null, confidence: 'confirmed' }] }));
+    expect(r!.findings[0].plainTitle).toBe('Read-only users can get an error page');
+  });
+
   const answer = { verdict: 'request_changes', summary: 'one bug', findings: [{ path: 'a.ts', line: 3, severity: 'high', title: 'null deref', detail: 'x', failureScenario: 'y', confidence: 'confirmed' }] };
   it('reads a bare object', () => {
     expect(parseReviewResult(JSON.stringify(answer))).toEqual(answer);
@@ -361,6 +366,28 @@ describe('origin review run', () => {
     expect(out.error).toContain('node auth login');
     expect(base.calls.result).toEqual([]);
     expect(d.calls.result[0]).toMatchObject({ status: 'error' });
+  });
+
+  it('a sign-in that expired fails the run with how to sign in again', async () => {
+    const d = deps({
+      reviewerKey: 'machine',
+      run: async () => ({ code: 1, stdout: '{"type":"result","is_error":true,"terminal_reason":"api_error","result":"Failed to authenticate: OAuth session expired and could not be refreshed"}' }),
+      agentArgvFor: () => ['node'],
+    });
+    const [out] = await reviewRunCommand([RUN], {}, d);
+    expect(out.ok).toBe(false);
+    expect(out.error).toContain('node auth login');
+    expect(out.error).toContain('OAuth session expired');
+  });
+
+  it("an agent that exits with an error of its own fails the run with the agent's words", async () => {
+    const d = deps({
+      run: async () => ({ code: 1, stdout: '{"type":"result","is_error":true,"result":"API Error: 529 Overloaded"}' }),
+      agentArgvFor: () => ['node'],
+    });
+    const [out] = await reviewRunCommand([RUN], {}, d);
+    expect(out.ok).toBe(false);
+    expect(out.error).toBe('node exited with code 1: API Error: 529 Overloaded');
   });
 
   it('--keep-worktree leaves the worktree at the PR head, where the agent ran', async () => {

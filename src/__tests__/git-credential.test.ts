@@ -56,6 +56,17 @@ describe('gitCredentialCommand', () => {
     await gitCredentialCommand('get', h.io);
     expect(h.out()).toBe('username=origin-a\npassword=ogp_x\n');
   });
+  // git-lfs asks with the remote's path; RhodeCode's batch hrefs (objects, verify) stay under <repo>.git/info/lfs/.
+  it.each([
+    'origin/ws/r',
+    'origin/ws/r.git/info/lfs',
+    'origin/ws/r.git/info/lfs/objects/batch',
+    'origin/ws/r.git/info/lfs/objects/0816564f62cc4177b2cdabb08f1e61b53aad42585696722d2b9cacd59ed3ca8a',
+  ])('answers a Git LFS request for %s', async (lfsPath) => {
+    const h = harness(req(HOST, lfsPath), { fetchHosting: async () => ({ host: HOST, root: ROOT }) });
+    await gitCredentialCommand('get', h.io);
+    expect(h.out()).toBe('username=origin-a\npassword=ogp_x\n');
+  });
   it('compares the host and the root case-insensitively', async () => {
     const h = harness(req('Code.RhodeCode.com', 'ORIGIN/ws/r'));
     await gitCredentialCommand('get', h.io);
@@ -94,6 +105,22 @@ describe('gitCredentialCommand', () => {
     await gitCredentialCommand('get', h.io);
     expect(fetched).toBe(0);
     expect(h.out()).toBe('');
+  });
+  it('answers for the public git address too, with the credential the server names for its own host', async () => {
+    const PUBLIC = 'git.getorigin.io';
+    const hosting = async () => ({ host: HOST, root: ROOT, hosts: [HOST, PUBLIC] });
+    const pub = harness(req(PUBLIC), { fetchHosting: hosting });
+    await gitCredentialCommand('get', pub.io);
+    expect(pub.out()).toBe('username=origin-a\npassword=ogp_x\n');
+    const server = harness(req(HOST), { fetchHosting: hosting });
+    await gitCredentialCommand('get', server.io);
+    expect(server.out()).toBe('username=origin-a\npassword=ogp_x\n');
+    // Without the server naming it, the public name is just another host.
+    let fetched = 0;
+    const other = harness(req(PUBLIC), { fetchHosting: async () => ({ host: HOST, root: ROOT }), fetchCredential: async () => { fetched++; return CRED; } });
+    await gitCredentialCommand('get', other.io);
+    expect(other.out()).toBe('');
+    expect(fetched).toBe(0);
   });
   it.each(['store', 'erase'])('%s does nothing', async (action) => {
     let fetched = 0;
@@ -221,6 +248,25 @@ describe('installGitCredentialHelper', () => {
       expect(log.mock.calls.flat().join(' ')).toContain(`https://${HOST}/origin-staging/`);
     } finally {
       status.mockRestore(); cred.mockRestore(); log.mockRestore();
+    }
+  });
+  it('setup also scopes git sign-in to the public git address when the server names one', async () => {
+    const PUBLIC = 'git.getorigin.io';
+    const status = vi.spyOn(api, 'getHostingStatus').mockResolvedValue({ enabled: true, host: HOST, cloneHost: PUBLIC, root: ROOT, account: null, emailVerified: true });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await setupGitCredentialHelper();
+      for (const h of [HOST, PUBLIC]) {
+        expect(all(`credential.https://${h}/${ROOT}/.helper`), h).toEqual(['', expect.stringMatching(/git-credential$/)]);
+        expect(all(`credential.https://${h}/${ROOT}/.useHttpPath`), h).toEqual(['true']);
+      }
+      expect(log.mock.calls.flat().join(' ')).toContain(`https://${PUBLIC}/${ROOT}/`);
+      // An invalid public name is ignored; the server's own host is still set up.
+      status.mockResolvedValue({ enabled: true, host: HOST, cloneHost: 'bad host/x', root: ROOT, account: null, emailVerified: true });
+      await setupGitCredentialHelper();
+      expect(all(`credential.https://bad host/x/${ROOT}/.helper`)).toEqual([]);
+    } finally {
+      status.mockRestore(); log.mockRestore();
     }
   });
   it('setup against a server without root uses origin; an invalid root writes nothing', async () => {

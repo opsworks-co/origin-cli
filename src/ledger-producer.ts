@@ -23,7 +23,7 @@ import fs from 'fs';
 import { changedFilesBetween, readFileAtRev, gitIgnoredFiles } from './git-capture.js';
 import { debugLog } from './debug-log.js';
 import { listActiveSessions, loadSessionState, type SessionState } from './session-state.js';
-import { detectContention, detectLiveContention, contentionCoversTurn, noteContendersBack, peerSessionsFrom, readContentionTaint } from './checkout-contention.js';
+import { detectContention, detectLiveContention, contentionCoversTurn, livePeers, noteContendersBack, readContentionTaint } from './checkout-contention.js';
 import type { TurnObservation } from './resolve-turn.js';
 
 /**
@@ -147,8 +147,8 @@ export interface ProducerLedgerInputs {
  * A producer has only a journal tag, while the state store has the stable
  * session id needed by contention detection. A session with no state of its own
  * (the Codex daemon writes none, the transcript watcher only after its first
- * poll) is still asked about: every other session listed for the tree is a
- * possible rival, and a turn start lets one idle through that turn stand aside.
+ * poll) is still asked about: every other session listed for the tree, and
+ * every other Codex daemon thread in it (livePeers), is a possible rival, and a turn start lets one idle through that turn stand aside.
  * Once contention is observed, taint this journal for its remaining lifetime:
  * records already written during the collision cannot become attributable merely
  * because the peer exits before Stop runs.
@@ -171,7 +171,7 @@ export function producerLedgerIsContended(tag: string, workRoot: string, turnSta
     const bareTag = tag.replace(/^agy-/, '');
     const report = self
       ? detectLiveContention(self, workRoot, sessions)
-      : detectContention({ sessionId: '' }, workRoot, peerSessionsFrom(sessions.filter((s) => s.sessionTag !== bareTag)), Date.now(), turnStartMs);
+      : detectContention({ sessionId: '' }, workRoot, livePeers(workRoot, sessions.filter((s) => s.sessionTag !== bareTag), tag), Date.now(), turnStartMs);
     if (!report.contested) return false;
     // This is a correctness marker, not a lock: it deliberately survives the
     // peer's exit so contested records cannot be reclaimed on a later poll.

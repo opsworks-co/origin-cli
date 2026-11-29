@@ -13,6 +13,7 @@ import { captureGitState } from '../git-capture.js';
 import { writeSessionFiles } from '../local-entrypoint.js';
 import { api } from '../api.js';
 import { originOnlyClaudeMdHidesAgentsMd } from '../managed-block-diff.js';
+import { cachedLineAttributionNotice } from '../version-check.js';
 
 /**
  * The liveness signals `doctor` can see for a session, in the shape
@@ -111,12 +112,29 @@ export async function doctorCommand(opts?: { fix?: boolean; verbose?: boolean })
   const config = loadConfig();
   console.log(chalk.bold('\n  Origin Doctor\n'));
 
+  // A CLI below the line-attribution minimum captures fine but writes
+  // commit-level notes (OR-57). Read from the update-check cache — no
+  // network. Not an issue `--fix` can repair, so it is not counted.
+  const belowMin = cachedLineAttributionNotice();
+  if (belowMin) {
+    console.log(chalk.yellow(`  ⚠ ${belowMin}\n`));
+  }
+
   let issues = 0;
   let fixed = 0;
 
   // 1. Check current repo for stale session state
   const cwd = process.cwd();
   const repoPath = getGitRoot(cwd);
+
+  // OR-108: a RhodeCode-governed repo overrides every prompt opt-in; say so once.
+  if (repoPath) {
+    try {
+      const { governanceStatusLine } = await import('../rhodecode-governance.js');
+      const line = governanceStatusLine(repoPath, config as any);
+      if (line) console.log(chalk.gray(`  ℹ ${line}\n`));
+    } catch { /* informational only */ }
+  }
 
   if (repoPath) {
     const state = loadSessionState(cwd);

@@ -23,6 +23,8 @@ export interface DedupCandidate {
   claudeSessionId?: string;
   status?: string;
   prompts?: string[];
+  /** The launch start `prompts` is counted from — see carryForwardTurnState. */
+  startedAt?: string;
   promptShadows?: Array<{ promptIndex: number; shadowSha: string; capturedAt: string }>;
   promptStartedAt?: number[];
   // Everything else a turn accumulates. These were NOT carried before, so a
@@ -67,9 +69,28 @@ export function findDuplicateStateForSession<T extends DedupCandidate>(
  * state. Baselines (headShaAtStart etc.) are deliberately NOT copied — those
  * belong to this launch. Mutates and returns `state` for convenience.
  */
+/** True when `a` is a valid time strictly before `b` (or `b` is unusable). */
+function earlierIso(a: string, b: string | undefined): boolean {
+  const ta = Date.parse(a);
+  if (!Number.isFinite(ta)) return false;
+  const tb = typeof b === 'string' ? Date.parse(b) : NaN;
+  return !Number.isFinite(tb) || ta < tb;
+}
+
 export function carryForwardTurnState<T extends DedupCandidate>(state: T, dup: DedupCandidate): T {
   if (Array.isArray(dup.prompts) && dup.prompts.length > (state.prompts?.length || 0)) {
     state.prompts = dup.prompts;
+    // `prompts` holds the turns since `startedAt`: Stop counts every transcript
+    // prompt older than `startedAt` into `promptIndexBase` and adds the list on
+    // top. A carried list is the OLD launch's, so it must keep the old launch's
+    // start, or the turns it carries are counted twice — once in the list, once
+    // in the base. Prod 85a61814: a resume carried 80 turns and stamped
+    // `startedAt` at the resume; the next Stop's base was 80, every turn id was
+    // sent 80 rows up, the server moved each real row there, and the saved
+    // mappings came back at 0..79 as id-less twins.
+    if (typeof dup.startedAt === 'string' && earlierIso(dup.startedAt, state.startedAt)) {
+      state.startedAt = dup.startedAt;
+    }
   }
   if (Array.isArray(dup.promptShadows) && dup.promptShadows.length > (state.promptShadows?.length || 0)) {
     state.promptShadows = dup.promptShadows;

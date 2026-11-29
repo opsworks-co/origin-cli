@@ -118,7 +118,8 @@ function expectRecordFor(sha: string, expectedAgent: string): any {
   const record = n.attribution_record;
   expect(record, 'note has no attribution_record').toBeDefined();
   expect(readRecord(record).status).toBe('exact');
-  expect(record.revision).toEqual({ vcs: 'git', id: sha });
+  // OR-108: the commit's own line counts ride with the revision.
+  expect(record.revision).toEqual({ vcs: 'git', id: sha, diff_stats: { lines_added: expect.any(Number), lines_removed: expect.any(Number) } });
   expect(record.contributions[0].agent).toEqual({ id: expectedAgent });
   expect(record.contributions[0].session.id).toBe(SERVER_ID);
   // Connected to a server that knows the session: the record points at it.

@@ -42,6 +42,8 @@ export interface ReviewFinding {
   line: number | null;
   severity: ReviewSeverity;
   title: string;
+  /** The title in plain words for the person (no code names). */
+  plainTitle?: string;
   detail: string;
   failureScenario: string | null;
   confidence: ReviewConfidence;
@@ -54,6 +56,8 @@ export interface ReviewEarlierAnswer {
   ref: string;
   status: string;
   note: string;
+  /** The note in plain words, for the person (no code names). */
+  forYou?: string;
 }
 
 export interface ReviewResult {
@@ -218,7 +222,8 @@ function normFinding(v: unknown): ReviewFinding | null {
   const detail = str(f.detail) || title;
   const failureScenario = str(f.failureScenario ?? f.failure_scenario) || null;
   const earlier = str(f.earlier) || null;
-  return { path: p, line, severity, title, detail, failureScenario, confidence, ...(earlier ? { earlier } : {}) };
+  const plainTitle = str(f.plainTitle);
+  return { path: p, line, severity, title, ...(plainTitle ? { plainTitle } : {}), detail, failureScenario, confidence, ...(earlier ? { earlier } : {}) };
 }
 
 function normResult(v: unknown): ReviewResult | null {
@@ -238,7 +243,7 @@ function normResult(v: unknown): ReviewResult | null {
   // Passed through for the server to check (review-run-packet.ts normalizeReviewResult).
   const earlier = Array.isArray(r.earlier)
     ? r.earlier.flatMap((e) => (e && typeof e === 'object' && str((e as any).ref) && str((e as any).status)
-      ? [{ ref: str((e as any).ref), status: str((e as any).status), note: str((e as any).note) }] : []))
+      ? [{ ref: str((e as any).ref), status: str((e as any).status), note: str((e as any).note), ...(str((e as any).forYou) ? { forYou: str((e as any).forYou) } : {}) }] : []))
     : [];
   const score = typeof r.score === 'number' && Number.isFinite(r.score) ? r.score : null;
   return { verdict, ...(score !== null ? { score } : {}), summary, findings, ...(earlier.length ? { earlier } : {}) };

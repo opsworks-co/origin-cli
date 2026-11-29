@@ -11,6 +11,7 @@ import { currentOwner, isForeignSession } from '../session-owner.js';
 import { describeSyncBlock, type SyncBlockCode } from '../sync-block.js';
 import { processPendingForeignAction } from './sessions.js';
 import { git, gitDetailed } from '../utils/exec.js';
+import { cachedLineAttributionNotice } from '../version-check.js';
 
 const HEX = /^[a-fA-F0-9]{4,64}$/;
 
@@ -62,6 +63,13 @@ export async function statusCommand(opts: { global?: boolean; all?: boolean } = 
   const agentConfig = loadAgentConfig();
 
   console.log(chalk.bold('\n  Origin Status\n'));
+
+  // Below the line-attribution minimum (OR-57) — from the update-check
+  // cache, no network.
+  const belowMin = cachedLineAttributionNotice();
+  if (belowMin) {
+    console.log(chalk.yellow(`  ⚠ ${belowMin}\n`));
+  }
 
   // Mode status. NOTE: `hasCreds` means only "a key is saved locally" — it
   // does NOT mean the server still accepts that key. After an account/org is
@@ -383,6 +391,12 @@ export async function statusCommand(opts: { global?: boolean; all?: boolean } = 
           console.log(chalk.gray(`    Git notes:   ${chalk.green(String(count))} commits annotated`));
         }
       }
+    } catch { /* ignore */ }
+    // OR-108: why this repo's notes carry no prompts, whatever was opted into.
+    try {
+      const { governanceStatusLine } = await import('../rhodecode-governance.js');
+      const line = governanceStatusLine(repoPath, loadConfig() as any);
+      if (line) console.log(chalk.gray(`    Prompts:     ${line}`));
     } catch { /* ignore */ }
   }
 

@@ -330,6 +330,10 @@ export interface ManualTodo {
   /** The session that typed it, when there was one. */
   sessionId?: string;
   branch?: string | null;
+  /** The task card's body (add_todo): context, where, done-when. The issue takes it as its description. */
+  description?: string;
+  /** bug | feature | task | chore — the issue's type (add_todo). */
+  type?: string;
 }
 
 /**

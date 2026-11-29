@@ -21,8 +21,9 @@ import { antigravityBackgroundNote, createBackgroundProject, removeBackgroundPro
 import { cursorBackgroundNote, removeCursorScope, writeCursorScope } from '../cursor-scope.js';
 import { DEFAULT_BACKGROUND_TIMEOUT_MIN } from '../background-supervisor.js';
 import {
-  ISSUE_AGENTS, issueBusy, type IssueBusy, agentBackgroundArgv, agentLaunchArgv, buildIssuePrompt, buildPreflightPrompt, buildResumePrompt, isIssueAgent, issueBranchName, mentionedPaths, PREFLIGHT_AGENTS,
-  type IssueAgent,
+  ISSUE_AGENTS, AGENT_MODEL_ID, MODEL_FLAG, issueBusy, type IssueBusy, agentBackgroundArgv, agentLaunchArgv, buildIssuePrompt, buildPreflightPrompt, buildResumePrompt, isIssueAgent, issueBranchName, PREFLIGHT_AGENTS,
+  memoryTerms, rareIssueTerms, selectMemoryLines, tidyMemoryText,
+  type IssueAgent, type PromptMemorySession,
 } from '../issue-prompt.js';
 import { writePendingIssueLink } from '../issue-link.js';
 import { describePublish, publishIssueBranch, type PublishInput } from '../issue-publish.js';
@@ -44,6 +45,8 @@ export interface ResolvedIssue {
   repoId?: string | null;
   /** The repo-memory TODO id this issue is, if any. */
   memoryTodoId?: string | null;
+  /** A memory TODO: the agent session that recorded it — its record leads the prompt's memory. */
+  sourceSessionId?: string | null;
   /** A review fix: the branch of the pull request it updates. */
   workBranch?: string | null;
   /** …and that pull request's number. */
@@ -61,10 +64,14 @@ export interface ResolvedIssue {
   questions?: IssueQuestion[];
   /** The Origin session of the issue's newest run; null = it linked none; undefined = not known. */
   latestRunSessionId?: string | null;
+  /** Auto-answer is on for it (the issue's setting, else the repo's): the agent decides open choices itself. */
+  autoAnswer?: boolean;
 }
 
 export interface IssueStartOptions {
   agent?: string;
+  /** --model: what the agent runs on (MODEL_FLAG agents); unset = its own default. */
+  model?: string;
   branch?: string | boolean; // commander: --no-branch sets branch=false
   /** Work in a linked worktree: true = the default place beside the repo, a string = that path. */
   worktree?: string | boolean;
@@ -86,8 +93,21 @@ export interface IssueStartOptions {
    * and its run may be on the one captures here don't go to.
    */
   repoId?: string;
+  /**
+   * The run a Runner claimed from the web's Start menu (hidden --run-id, passed
+   * by `origin review runner`): every run report names it, so the queued row
+   * the Start dialog follows becomes this run instead of a second one.
+   */
+  runId?: string;
   /** One arm of `origin issue race`: work on `<issue branch>-<suffix>` (not a CLI flag). */
   branchSuffix?: string;
+  /**
+   * One arm of a race on a machine runner (hidden --race-arm, passed by
+   * `origin review runner` with the arm's --branch): treated as a race arm, as
+   * branchSuffix is — no read-only check first, no resuming a session that
+   * asked, refused on a review fix — on the branch the server named.
+   */
+  raceArm?: boolean;
   json?: boolean;
 }
 
@@ -104,13 +124,13 @@ export interface IssueStartDeps {
     getIssue: (repoId: string, shortId: string) => Promise<any>;
     updateIssue: (repoId: string, shortId: string, data: Record<string, unknown>) => Promise<any>;
     /** Optional: reports the run to the issue's Start dialog. */
-    startIssueRun?: (repoId: string, shortId: string, data: { agent: string; branch: string | null; background: boolean; hostname: string; status?: 'not_started'; detail?: string }) => Promise<any>;
+    startIssueRun?: (repoId: string, shortId: string, data: { agent: string; branch: string | null; background: boolean; hostname: string; status?: 'not_started'; detail?: string; runId?: string }) => Promise<any>;
     endIssueRun?: (repoId: string, shortId: string, runId: string, data: { status: 'done' | 'failed' | 'timed_out'; exitCode: number; detail: string | null }) => Promise<any>;
     /** Optional: puts the pre-start pass's questions (answered or not) on the issue. */
-    postIssueQuestions?: (repoId: string, shortId: string, data: { questions: Array<{ question: string; answer: string | null; suggestion?: string | null }>; agent: string }) => Promise<any>;
+    postIssueQuestions?: (repoId: string, shortId: string, data: { questions: Array<{ question: string; answer: string | null; suggestion?: string | null; auto?: boolean }>; agent: string }) => Promise<any>;
   } | null;
   memoryLines: (repoPath: string, issue: ResolvedIssue) => string[];
-  openTodos: (repoPath: string) => Array<{ id: string; text: string }>;
+  openTodos: (repoPath: string) => Array<{ id: string; text: string; sessionId?: string | null }>;
   /** Runs the agent; resolves with its exit code. */
   run: (bin: string, args: string[], cwd: string) => Promise<number>;
   /**
@@ -137,6 +157,11 @@ export interface IssueStartDeps {
   ask?: (question: string) => Promise<string | null>;
   /** Optional: is that agent session on this computer, so a resume can find it? */
   hasSession?: (agent: IssueAgent, agentSessionId: string, work: string) => Promise<boolean>;
+  /**
+   * Optional: does the Claude Code at `exe` take `--permission-mode auto`?
+   * Older ones exit 1 on it. null = can't tell (the run uses `auto`).
+   */
+  claudeAutoMode?: (exe: string) => boolean | null;
 }
 
 function git(args: string[], cwd: string): string {
@@ -185,6 +210,7 @@ function apiIssue(it: any, repoId: string): ResolvedIssue {
   return {
     shortId: it.shortId, title: it.title, description: it.description, type: it.type, status: it.status,
     source: typeof it.source === 'string' ? it.source : null,
+    sourceSessionId: typeof it.sourceSessionId === 'string' ? it.sourceSessionId : null,
     origin: 'api', repoId,
     // A review fix: the PR it updates, and that PR's branch.
     workBranch: typeof it.workBranch === 'string' ? it.workBranch : null,
@@ -200,8 +226,30 @@ function apiIssue(it: any, repoId: string): ResolvedIssue {
     agentPrompt: typeof it.agentPrompt === 'string' && it.agentPrompt.trim() ? it.agentPrompt : null,
     busy: issueBusy(it, Date.now()),
     questions: questionsOf(it),
-    latestRunSessionId: Array.isArray(it?.runs) ? (it.runs.length > 0 ? (typeof it.runs[0]?.sessionId === 'string' ? it.runs[0].sessionId : null) : undefined) : undefined,
+    autoAnswer: it?.autoAnswerOn === true,
+    latestRunSessionId: latestRunSessionIdOf(it?.runs),
   };
+}
+
+/** Run rows that launched no agent: waiting for a runner, being launched by one, or refused before the agent started. */
+const NO_AGENT_RUN = new Set(['queued', 'claimed', 'not_started']);
+
+/**
+ * The Origin session of the issue's newest run that launched an agent (for
+ * pickResume): null when that run linked none, undefined when the server
+ * sent no runs or none launched one.
+ *
+ * Rows that launched nothing are skipped. A Start on a machine runner queues
+ * its own row before this CLI reads the issue, and a Start that stopped on a
+ * question leaves a `not_started` one — counted as "a run after the one that
+ * asked", either made every runner Start begin fresh instead of going on
+ * with the session that asked (2026-11-17, fix-177c).
+ */
+export function latestRunSessionIdOf(runs: unknown): string | null | undefined {
+  if (!Array.isArray(runs)) return undefined;
+  const run = runs.find((r) => r && !NO_AGENT_RUN.has(String(r.status ?? '')));
+  if (!run) return undefined;
+  return typeof run.sessionId === 'string' && run.sessionId ? run.sessionId : null;
 }
 
 /** Why Origin could not be asked, when it couldn't: resolveIssue fills it in. */
@@ -223,7 +271,7 @@ export async function resolveIssue(
   lookup: IssueLookup = {},
   pinnedRepoId: string | null = null,
 ): Promise<ResolvedIssue | null> {
-  let todos: Array<{ id: string; text: string }> | null = null;
+  let todos: Array<{ id: string; text: string; sessionId?: string | null }> | null = null;
   const loadTodos = () => {
     if (todos) return todos;
     try { todos = deps.openTodos(roots.canonical); } catch { todos = []; }
@@ -287,7 +335,7 @@ export async function resolveIssue(
     const title = todo.text.length > 200 ? `${todo.text.slice(0, 197)}…` : todo.text;
     return {
       shortId: todo.id, title, description: todo.text.length > 200 ? todo.text : null,
-      origin: 'memory-todo', memoryTodoId: todo.id,
+      origin: 'memory-todo', memoryTodoId: todo.id, sourceSessionId: todo.sessionId ?? null,
     };
   }
   return null;
@@ -487,49 +535,62 @@ function commonGitDir(cwd: string): string {
   return path.isAbsolute(d) ? d : path.resolve(cwd, d);
 }
 
-/** Repo memory that bears on the issue: entries touching the paths it names, then a history search on its title. */
+/**
+ * Repo memory that bears on the issue: picked from the note by
+ * selectMemoryLines, the same rule the server's preview uses (a memory TODO's
+ * own session, then sessions on the paths it names, then sessions sharing a
+ * word with it that is rare here). Then history-search hits on its title, but
+ * only those that share such a rare word: BM25 ranks five hits whatever they
+ * are, and a title full of "repo" and "commit" brought five unrelated ones.
+ */
 export function defaultMemoryLines(repoPath: string, issue: ResolvedIssue): string[] {
   const lines: string[] = [];
   const seen = new Set<string>();
   const add = (l: string) => {
-    const k = l.toLowerCase();
-    if (!l.trim() || seen.has(k)) return;
+    const line = tidyMemoryText(l);
+    const k = line.toLowerCase();
+    if (!line || seen.has(k)) return;
     seen.add(k);
-    lines.push(l);
+    lines.push(line);
   };
-  const paths = mentionedPaths(`${issue.title}\n${issue.description || ''}`);
+  let sessions: PromptMemorySession[] = [];
   try {
-    if (paths.length > 0) {
-      const { getRepoMemory } = requireMemory();
-      const mem = getRepoMemory({ repoPath, paths, includeDetail: true, sessionLimit: 5, commitLimit: 5 });
-      for (const s of [...mem.sessions].reverse()) {
-        for (const d of ((s.decisions as unknown[]) || []).slice(0, 3)) {
-          const text = typeof d === 'string' ? d : (d as any)?.text;
-          if (text) add(`Decision (${s.sessionId}): ${text}`);
-        }
-        if (s.summary) add(`Session ${s.sessionId} (${s.agent || 'agent'}${s.endedAt ? `, ${String(s.endedAt).slice(0, 10)}` : ''}) on ${((s.files as string[]) || []).slice(0, 3).join(', ')}: ${s.summary}`);
-      }
-    }
+    const { readAllSessionMemory, readArchivedMemory } = requireMemoryCore();
+    sessions = (readAllSessionMemory(repoPath) || []) as PromptMemorySession[];
+    let archived: Array<{ text?: unknown; sessionId?: unknown }> = [];
+    try { archived = readArchivedMemory(repoPath).decisions || []; } catch { archived = []; }
+    for (const l of selectMemoryLines({
+      sessions, archivedDecisions: archived, title: issue.title, description: issue.description,
+      sourceSessionId: issue.memoryTodoId ? issue.sourceSessionId ?? null : null,
+    })) add(l);
   } catch { /* no memory — the prompt goes without */ }
   try {
-    const { searchHistory } = requireHistory();
-    const res = searchHistory(repoPath, issue.title, { limit: 5 });
-    for (const h of res.hits) {
-      if (h.todoId && h.todoId === issue.memoryTodoId) continue; // the issue itself
-      add(`${h.kind}${h.sessionId ? ` ${h.sessionId.slice(0, 8)}` : ''}: ${h.title}${h.snippet && h.snippet !== h.title ? ` — ${h.snippet}` : ''}${h.files?.length ? ` (${h.files.slice(0, 3).join(', ')})` : ''}`);
+    const rare = rareIssueTerms(sessions, issue.title, issue.description);
+    if (rare.size > 0) {
+      const { searchHistory } = requireHistory();
+      const res = searchHistory(repoPath, issue.title, { limit: 8 });
+      let kept = 0;
+      for (const h of res.hits) {
+        if (kept >= 5) break;
+        if (h.todoId && h.todoId === issue.memoryTodoId) continue; // the issue itself
+        const text = `${h.title} ${h.snippet || ''} ${(h.files || []).join(' ')}`;
+        if (![...memoryTerms(text)].some((t) => rare.has(t))) continue;
+        add(`${h.kind}${h.sessionId ? ` ${h.sessionId.slice(0, 8)}` : ''}: ${h.title}${h.snippet && h.snippet !== h.title ? ` — ${h.snippet}` : ''}${h.files?.length ? ` (${h.files.slice(0, 3).join(', ')})` : ''}`);
+        kept++;
+      }
     }
   } catch { /* no history */ }
   return lines;
 }
 
 // The memory readers are synchronous modules; loaded once, on first use.
-let memoryMod: typeof import('../mcp/repo-memory.js') | null = null;
 let historyMod: typeof import('../history-search.js') | null = null;
-function requireMemory() { if (!memoryMod) throw new Error('memory module not loaded'); return memoryMod; }
+let memoryCoreMod: typeof import('../memory.js') | null = null;
+function requireMemoryCore() { if (!memoryCoreMod) throw new Error('memory module not loaded'); return memoryCoreMod; }
 function requireHistory() { if (!historyMod) throw new Error('history module not loaded'); return historyMod; }
 export async function loadMemoryModules(): Promise<void> {
-  try { memoryMod = await import('../mcp/repo-memory.js'); } catch { memoryMod = null; }
   try { historyMod = await import('../history-search.js'); } catch { historyMod = null; }
+  try { memoryCoreMod = await import('../memory.js'); } catch { memoryCoreMod = null; }
 }
 
 async function defaultDeps(): Promise<IssueStartDeps> {
@@ -546,7 +607,7 @@ async function defaultDeps(): Promise<IssueStartDeps> {
     connected: isConnectedMode,
     api: { previewRoute: api.previewRoute, getIssue: api.getIssue, updateIssue: api.updateIssue, startIssueRun: api.startIssueRun, endIssueRun: api.endIssueRun, postIssueQuestions: api.postIssueQuestions },
     memoryLines: defaultMemoryLines,
-    openTodos: (repoPath) => getOpenTodos(repoPath).map((t) => ({ id: t.id, text: t.text })),
+    openTodos: (repoPath) => getOpenTodos(repoPath).map((t) => ({ id: t.id, text: t.text, sessionId: t.sessionId || null })),
     run: defaultRun,
     spawnBackground: defaultSpawnBackground,
     self: [process.execPath, path.resolve(process.argv[1] || '')],
@@ -557,7 +618,33 @@ async function defaultDeps(): Promise<IssueStartDeps> {
     preflight: (agent, prompt, cwd, exe) => runPreflight(agent, prompt, cwd, exe),
     ask: (q) => askInTerminal(q),
     hasSession: (agent, id, work) => sessionOnThisComputer(agent, id, work),
+    claudeAutoMode: (exe) => defaultClaudeAutoMode(exe),
   };
+}
+
+/**
+ * Reads `claude --help`: does its --permission-mode list "auto"? Claude Code
+ * before auto mode lists acceptEdits, bypassPermissions, default, dontAsk and
+ * plan, and exits 1 on `auto`. null when the help can't be read.
+ */
+export function claudeHelpHasAutoMode(help: string): boolean | null {
+  const at = help.indexOf('--permission-mode');
+  if (at < 0) return null;
+  // That option's text runs to the next option line.
+  const rest = help.slice(at + '--permission-mode'.length);
+  const next = rest.search(/\n\s*-{1,2}[A-Za-z]/);
+  const text = next < 0 ? rest : rest.slice(0, next);
+  if (!/choices:/.test(text)) return null;
+  return /["']auto["']/.test(text);
+}
+
+function defaultClaudeAutoMode(exe: string): boolean | null {
+  try {
+    const t = launchTarget(exe, ['--help']);
+    const r = spawnSync(t.file, t.args, { encoding: 'utf-8', timeout: 10_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (r.error || typeof r.stdout !== 'string') return null;
+    return claudeHelpHasAutoMode(r.stdout);
+  } catch { return null; }
 }
 
 /** The Agents page's own sign-in probe (agent-setup.ts); unknown agents and errors are "can't tell". */
@@ -604,13 +691,22 @@ export async function issueStartCommand(
   opts: IssueStartOptions = {},
   injected?: Partial<IssueStartDeps>,
 ): Promise<IssueStartResult | null> {
-  const base: IssueStartDeps = { ...(await defaultDeps()), ...(injected || {}) };
+  const loaded: IssueStartDeps = { ...(await defaultDeps()), ...(injected || {}) };
+  const base = withRunId(loaded, opts.runId);
   const said: string[] = [];
   const deps: IssueStartDeps = { ...base, error: (m: string) => { said.push(m); base.error(m); } };
   const launch: LaunchReport = { repoId: opts.repoId?.trim() || null, shortId: id.replace(/^#(?=\d+$)/, ''), reported: false, reason: null };
   const result = await startIssue(id, opts, deps, launch);
   if (!result && opts.background && !launch.reported) await reportNotStarted(deps, launch, (opts.agent || 'claude').toLowerCase(), launch.reason ?? said.join('\n'));
   return result;
+}
+
+/** Deps whose run reports all name `runId` (a run a Runner claimed), when there is one. Pure. */
+export function withRunId(deps: IssueStartDeps, runId: string | undefined): IssueStartDeps {
+  const id = runId?.trim();
+  const start = deps.api?.startIssueRun;
+  if (!id || !deps.api || !start) return deps;
+  return { ...deps, api: { ...deps.api, startIssueRun: (repoId, shortId, data) => start(repoId, shortId, { ...data, runId: id }) } };
 }
 
 /**
@@ -637,6 +733,17 @@ async function startIssue(
   const agent = (opts.agent || 'claude').toLowerCase();
   if (!isIssueAgent(agent)) {
     deps.error(chalk.red(`Unknown agent "${opts.agent}". Use one of: ${ISSUE_AGENTS.join(', ')}.`));
+    process.exitCode = 2;
+    return null;
+  }
+  const model = opts.model?.trim() || null;
+  if (model && !AGENT_MODEL_ID.test(model)) {
+    deps.error(chalk.red(`"${opts.model}" is not a model name.`));
+    process.exitCode = 2;
+    return null;
+  }
+  if (model && !MODEL_FLAG[agent]) {
+    deps.error(chalk.red(agent === 'print' ? '--model needs an agent to run; print only shows the prompt.' : `--model works with ${Object.keys(MODEL_FLAG).join(', ')}; ${agent} runs on its own setting.`));
     process.exitCode = 2;
     return null;
   }
@@ -724,7 +831,8 @@ async function startIssue(
     process.exitCode = 2;
     return null;
   }
-  if (opts.branchSuffix) {
+  const raceArm = !!opts.branchSuffix || (!!opts.raceArm && typeof opts.branch === 'string' && !!opts.branch.trim());
+  if (raceArm) {
     // A race arm: its own branch beside the others. A review fix updates one
     // pull request's branch, so it has nothing to race on.
     if (issue.workBranch) {
@@ -732,7 +840,9 @@ async function startIssue(
       process.exitCode = 2;
       return null;
     }
-    branch = `${issueBranchName(issue.shortId, issue.title)}-${opts.branchSuffix}`;
+    branch = opts.branchSuffix
+      ? `${issueBranchName(issue.shortId, issue.title)}-${opts.branchSuffix}`
+      : (opts.branch as string).trim();
   } else if (opts.branch !== false) {
     branch = typeof opts.branch === 'string' && opts.branch.trim()
       ? opts.branch.trim()
@@ -786,6 +896,7 @@ async function startIssue(
     pullRequest: publishPr,
     // What earlier runs asked and people answered: the run starts from it.
     clarifications: questions,
+    autoAnswer: issue.autoAnswer === true,
     ...extra,
   });
   let prompt = issue.agentPrompt ?? buildIssuePrompt(promptInput());
@@ -795,7 +906,7 @@ async function startIssue(
   // issue against the code first, and ask what can't be settled now.
   let resumeSessionId: string | null = null;
   // Not for a race arm: each arm would ask the same questions (issue-race.ts).
-  if (opts.background && !opts.branchSuffix) {
+  if (opts.background && !raceArm) {
     const resume = opts.resume === false ? null : pickResume(questions, agent, issue.latestRunSessionId);
     if (resume && deps.hasSession && (await deps.hasSession(agent, resume.agentSessionId, work))) {
       resumeSessionId = resume.agentSessionId;
@@ -813,11 +924,18 @@ async function startIssue(
       if (!pf) {
         deps.log(chalk.gray('  The check did not answer — starting without it.'));
       } else {
-        const asked: Array<{ question: string; answer: string | null; suggestion: string | null }> = [];
+        const asked: Array<{ question: string; answer: string | null; suggestion: string | null; auto?: boolean }> = [];
         for (const [i, q] of pf.questions.entries()) {
           const suggestion = pf.suggestions?.[i]?.trim() || null;
           deps.log(chalk.cyan(`? ${q}`));
           if (suggestion) deps.log(chalk.gray(`  Agent's best guess: ${suggestion}`));
+          if (issue.autoAnswer) {
+            // Auto-answer: nobody is asked. The guess is the answer; with no
+            // guess the run starts anyway and decides it (the prompt says so).
+            deps.log(chalk.gray(suggestion ? '  Auto-answer is on — going with the guess.' : '  Auto-answer is on — the agent decides it while it works.'));
+            asked.push({ question: q, answer: suggestion, suggestion, ...(suggestion ? { auto: true } : {}) });
+            continue;
+          }
           const answer = deps.ask ? await deps.ask('  Your answer (empty = answer later on the issue):') : null;
           asked.push({ question: q, answer, suggestion });
         }
@@ -833,7 +951,7 @@ async function startIssue(
             questions = [...questions, ...asked.map((a, i) => ({ id: `local-${i}`, question: a.question, answer: a.answer, from: 'preflight' as const, agent, agentSessionId: null, sessionId: null }))];
           }
           const open = asked.filter((a) => !a.answer);
-          if (open.length > 0) {
+          if (open.length > 0 && !issue.autoAnswer) {
             launch.reason = `${issue.shortId} needs ${open.length === 1 ? 'an answer' : `${open.length} answers`} before an agent can work on it alone, so no agent started. Answer on this issue, then Start again.`;
             deps.log(chalk.yellow(`${issue.shortId} needs ${open.length === 1 ? 'an answer' : `${open.length} answers`} before an agent can work on it alone — not starting.`));
             deps.log(chalk.gray(issue.repoId
@@ -897,7 +1015,14 @@ async function startIssue(
       try { cursorScope = writeCursorScope(work); } catch { cursorScope = null; }
     }
     const runPrompt = agyProject ? `${prompt}\n\n${antigravityBackgroundNote()}` : cursorScope ? `${prompt}\n\n${cursorBackgroundNote()}` : prompt;
-    const bargv = agentBackgroundArgv(agent, runPrompt, commonGitDir(work), { antigravityProject: agyProject?.id, resumeSessionId });
+    // A Claude Code too old for `--permission-mode auto` exits 1 on it at once:
+    // give it edits and git instead, and say how to get auto mode.
+    const claudeExe = agent === 'claude' ? findOnPath('claude', deps.env, deps.platform) : null;
+    const claudeAutoMode = claudeExe && deps.claudeAutoMode ? deps.claudeAutoMode(claudeExe) !== false : true;
+    if (!claudeAutoMode) {
+      deps.error(chalk.yellow('This Claude Code has no auto permission mode, so the run may edit files and run git only. Run `claude update` on this computer for auto mode.'));
+    }
+    const bargv = agentBackgroundArgv(agent, runPrompt, commonGitDir(work), { antigravityProject: agyProject?.id, resumeSessionId, model, claudeAutoMode });
     const bexe = bargv ? findOnPath(bargv[0], deps.env, deps.platform) : null;
     if (!bargv || !bexe) {
       removeBackgroundProject(agyProject?.file);
@@ -950,7 +1075,7 @@ async function startIssue(
   }
 
   // Launch, or print.
-  const argv = agentLaunchArgv(agent, prompt);
+  const argv = agentLaunchArgv(agent, prompt, model);
   const exe = argv ? findOnPath(argv[0], deps.env, deps.platform) : null;
   if (argv && exe) {
     deps.log(chalk.gray(`Starting ${argv[0]} on ${issue.shortId}…`));
@@ -1089,6 +1214,8 @@ export async function issueAnswerAction(id: string, words: string[] | string, op
     deps.log(chalk.green(`✓ Answered on ${issue.shortId}: ${chalk.gray(String(r?.answered?.question ?? '').slice(0, 200))}`));
     const left = questionsOf(r).filter((q) => !q.answer);
     if (left.length > 0) deps.log(chalk.yellow(`  ${left.length} question${left.length === 1 ? '' : 's'} still open — answer ${left.length === 1 ? 'it' : 'them'} too before starting.`));
+    // The run was on a machine runner: the server queued it there again.
+    else if (r?.restart?.runner) deps.log(chalk.green(`  ${r.restart.agent || 'The agent'} is starting again on ${r.restart.runner} with the answers.`));
     else deps.log(chalk.gray(`  Start again: origin issue start ${issue.shortId} --background`));
   } catch (err: any) {
     const open = (issue.questions ?? []).filter((q) => !q.answer);

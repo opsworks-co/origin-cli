@@ -2,6 +2,7 @@ import fs from 'fs';
 import { git, gitDetailed, gitOrNull } from './utils/exec.js';
 import { loadConfig } from './config.js';
 import { sessionBranchPushTarget, type SessionBranchPushTarget } from './prompt-privacy.js';
+import { isGovernedRemote, resolveRemoteUrl } from './rhodecode-governance.js';
 import { commitTreeMaybeSigned } from './signing.js';
 import type { PrePushRef } from './git-notes.js';
 import { redactPromptChangeContent, secretRedactionEnabled } from './captured-diff-redaction.js';
@@ -821,6 +822,10 @@ export function pushSessionBranchTo(
     const execOpts = { cwd: repoPath, timeoutMs: Math.min(15_000, opts.timeoutMs ?? 15_000) };
     if (execOpts.timeoutMs < 1_000) return false; // the caller's budget is spent
     if (gitDetailed(['rev-parse', '--verify', '--quiet', `refs/heads/${BRANCH}`], execOpts).status !== 0) return false;
+    // OR-108 (D4), defense in depth: this is the only sender, so it refuses a
+    // RhodeCode-governed destination even if a caller skipped the policy.
+    const destination = target.kind === 'snapshot' ? resolveRemoteUrl(repoPath, target.remote) : undefined;
+    if (isGovernedRemote(repoPath, destination)) return false;
     if (target.kind === 'snapshot') {
       // '--' ends the options: the value was validated, this is defense in depth.
       return gitDetailed(['push', '--no-verify', '--quiet', '--', target.remote, BRANCH], execOpts).status === 0;

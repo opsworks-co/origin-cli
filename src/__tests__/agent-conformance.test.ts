@@ -29,6 +29,12 @@ const HANDLED_EVENTS = new Set([
   // Claude Code's Notification — handled ahead of the switch in runHookEvent
   // (agent-notify.ts), not a capture event.
   'notification',
+  // Cursor's preToolUse: the code map answer only (codemap/cursor-hint.ts),
+  // handled ahead of the switch; it records nothing, so Cursor stays 'edit'.
+  'code-map-hint',
+  // agy's PreInvocation: delivers the queued code map answer
+  // (codemap/agy-hint.ts), handled ahead of the switch; records nothing.
+  'pre-invocation',
 ]);
 
 /**

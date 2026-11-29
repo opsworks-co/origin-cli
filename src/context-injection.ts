@@ -22,6 +22,8 @@
  */
 export function assembleRepoContext(blocks: {
   brief?: string | null;
+  /** Cache-only code map summary (see codemap/context.ts). Follows the brief. */
+  codemap?: string | null;
   attribution?: string | null;
   memory?: string | null;
   memoryPointer?: string | null;
@@ -31,6 +33,7 @@ export function assembleRepoContext(blocks: {
   startupCheck?: string | null;
 }): string | null {
   const brief = (blocks.brief || '').trim();
+  const codemap = (blocks.codemap || '').trim();
   let attribution = (blocks.attribution || '').trim();
   const memory = (blocks.memory || '').trim();
   const memoryPointer = (blocks.memoryPointer || '').trim();
@@ -64,7 +67,7 @@ export function assembleRepoContext(blocks: {
   // nothing — it spends a tool call to discover an empty ref.
   const check = pointer ? startupCheck : '';
 
-  const ordered = [brief, attribution, memory, pointer, todos, handoff, check].filter(Boolean);
+  const ordered = [brief, codemap, attribution, memory, pointer, todos, handoff, check].filter(Boolean);
   if (ordered.length === 0) return null;
   return ordered.join('\n\n');
 }

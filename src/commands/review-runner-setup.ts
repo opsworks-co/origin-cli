@@ -7,7 +7,8 @@
 //
 //   1. clones each --clone URL into <dir>/<owner>/<name> (default dir
 //      ~/origin-runner), or fetches a checkout already there, with the box's
-//      own git access — Origin never hands out repo credentials;
+//      own git access — and a GitHub repo the box cannot read, with Origin's
+//      short-lived read token (runner-git-access.ts);
 //   2. warns when no reviewer agent (claude, codex) is on PATH;
 //   3. on Linux, turns on lingering so the systemd user service keeps running
 //      after the SSH session ends;
@@ -21,6 +22,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { runDetailed } from '../utils/exec.js';
+import { cloneWithOriginAccess } from '../runner-git-access.js';
 import { findOnPath } from './issue-start.js';
 import { installReviewRunnerService, serviceLogFile, serviceSpec, type ServiceSpec } from './review-runner-service.js';
 
@@ -32,6 +34,9 @@ export interface RunnerSetupOptions {
   interval?: string;
   localCi?: boolean;
   localCiOnly?: boolean;
+  ciShell?: boolean;
+  ciCpus?: string;
+  ciMemory?: string;
 }
 
 export interface RunnerSetupDeps {
@@ -139,9 +144,9 @@ export async function runnerSetupCommand(opts: RunnerSetupOptions = {}, deps: Ru
       continue;
     }
     deps.mkdirp(path.dirname(target));
-    const r = deps.git(['clone', '--quiet', url, target]);
+    const r = cloneWithOriginAccess(deps.git, url, target);
     if (r.status === 0) {
-      log(chalk.green(`  ✓ cloned ${url}`));
+      log(chalk.green(`  ✓ cloned ${url}${r.viaOrigin ? "  (with Origin's read access: this machine has none of its own)" : ''}`));
       ready.push(target);
     } else {
       log(chalk.red(`  ✗ could not clone ${url}: ${lastLine(r.stderr)}`));
@@ -151,7 +156,8 @@ export async function runnerSetupCommand(opts: RunnerSetupOptions = {}, deps: Ru
 
   if (failed.length > 0) {
     log('');
-    log(chalk.yellow('This machine needs read access to the repos it could not clone. For example:'));
+    log(chalk.yellow("This machine has no read access to the repos it could not clone, and Origin's GitHub App could not read them for it. For example:"));
+    log(chalk.gray("  GitHub: install Origin's GitHub App on the repository (Settings → Integrations), then run this again"));
     log(chalk.gray('  GitHub: gh auth login && gh auth setup-git   (or add an SSH deploy key)'));
     log(chalk.gray('  Any host: a git credential helper, or an SSH key; --clone also takes git@host:owner/name.git'));
     log(chalk.gray('  Then run the same setup line again: what is already cloned is kept.'));

@@ -30,6 +30,15 @@ describe('enable hook generation on native Windows (isWindows → true)', () => 
     expect(cmd).toContain('hooks cursor session-start');
   });
 
+  it('Cursor: preToolUse runs the code map hint, only for Shell and Grep', () => {
+    installCursorHooks(dir);
+    installCursorHooks(dir);
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.cursor', 'hooks.json'), 'utf-8'));
+    expect(cfg.hooks.preToolUse).toHaveLength(1);
+    expect(cfg.hooks.preToolUse[0].command).toContain('hooks cursor code-map-hint');
+    expect(cfg.hooks.preToolUse[0].matcher).toBe('Shell|Grep');
+  });
+
   it('Cursor: re-install is idempotent against the Windows command form', () => {
     installCursorHooks(dir);
     installCursorHooks(dir); // second pass must recognize the Windows-form entry
@@ -44,6 +53,16 @@ describe('enable hook generation on native Windows (isWindows → true)', () => 
     installCopilotHooks(dir);
     const cp = JSON.parse(fs.readFileSync(path.join(dir, '.github', 'hooks', 'origin.json'), 'utf-8'));
     expect(cp.hooks.sessionStart[0].powershell).toContain('hooks copilot session-start');
+  });
+
+  it('Copilot: preToolUse runs the code map hint, only for its bash and grep tools', () => {
+    installCopilotHooks(dir);
+    installCopilotHooks(dir);
+    const cp = JSON.parse(fs.readFileSync(path.join(dir, '.github', 'hooks', 'origin.json'), 'utf-8'));
+    expect(cp.hooks.preToolUse).toHaveLength(1);
+    expect(cp.hooks.preToolUse[0].matcher).toBe('bash|grep');
+    expect(cp.hooks.preToolUse[0].bash).toContain('hooks copilot code-map-hint');
+    expect(cp.hooks.preToolUse[0].powershell).toContain('hooks copilot code-map-hint');
   });
 
   it('Copilot: the powershell field must NOT invoke npm\'s batch shim', () => {

@@ -22,6 +22,7 @@ import {
 import { parseMarkersFromTranscriptPath, readMarkerTurns, type CommitEvidence } from './origin-markers.js';
 import { parseTranscript } from './transcript.js';
 import { gitOrNull } from './utils/exec.js';
+import { tidyMemoryText } from './issue-prompt.js';
 
 export interface EndingSessionState {
   sessionId: string;
@@ -105,7 +106,8 @@ export function writeFinalSessionMemory(state: EndingSessionState): boolean {
 
   const prompts = (state.prompts && state.prompts.length > 0) ? state.prompts : undefined;
   const summary = summarizeFromCommitSubjects(sessionCommitSubjects(repoPath, state.sessionId))
-    || lastMessage.trim()
+    // The last message is a chat reply: no code blocks or home paths in memory.
+    || tidyMemoryText(lastMessage)
     || undefined;
   // Files: the ones each turn recorded, plus any the entry already carries.
   // With the default `memoryUpdate: session-end` no commit wrote an entry

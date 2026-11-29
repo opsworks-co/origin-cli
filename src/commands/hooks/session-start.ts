@@ -12,6 +12,8 @@ import { api } from '../../api.js';
 import { buildAttributionContext } from '../../attribution.js';
 import { isBenchmarkClonePath } from '../../benchmark-clone.js';
 import { buildBudgetBanner, buildBudgetWarningBanner, clearBudgetLockNotice, writeBudgetLockNotice } from '../../budget-breach.js';
+import { cliVersion } from '../../cli-version.js';
+import { lineAttributionNoticeFromStart } from '../../version-check.js';
 import { buildCodexThreadByCwdQuery } from '../../codex-thread-query.js';
 import { ensureConfigDir, isConnectedMode, loadAgentConfig, loadConfig, loadRepoConfig, saveAgentConfig } from '../../config.js';
 import { assembleRepoContext } from '../../context-injection.js';
@@ -28,12 +30,15 @@ import { matchIgnoredRepo } from '../../ignore-repos.js';
 import { buildMemoryBriefContext, buildMemoryContext, buildMemoryPointerContext, buildStartupCheckContext, isSubstantiveMemory, readAllSessionMemory, readMemoryBrief, readRecentMemory } from '../../memory.js';
 import { buildOpenTodosContext } from '../../todo.js';
 import { buildRepoBriefContext, maybeSpawnBriefGeneration } from '../../repo-brief.js';
+import { buildCodeMapContext } from '../../codemap/context.js';
+import { maybeSpawnCodeMapBuild } from '../../codemap/background.js';
 import { carryForwardTurnState, findDuplicateStateForSession, findSameTagStateForResume } from '../../session-dedup.js';
 import { pickWorktreeBootstrap, restampWorktreeBootstrap, type SessionStartBaseline } from '../../worktree-bootstrap.js';
 import { mergeAdoptedReservation, reservationAdoptedMeanwhile } from '../../reservation-adoption.js';
 import { samePath } from '../../paths.js';
 import { sendDesktopNotification } from '../../session-limits.js';
 import { clearSessionState, discoverAllGitRoots, discoverGitRoot, dropSessionMirror, findSessionByClaudeId, getBranch, getCanonicalRepoPath, getGitRoot, getHeadSha, getStatePath, getWorkingGitRoot, isProvisionalSessionId, isSessionAlive, listActiveSessions, loadSessionState, markSessionEnded, preferRegisteredSessionId, readStateAtTag, rememberLocalSessionId, saveSessionState, sessionTagFor, stampCaptured, startHeartbeat, stopHeartbeat } from '../../session-state.js';
+import { findNonGitVcsRoot, nonGitVcsRemoteUrl, type NonGitVcsRoot } from '../../vcs-root.js';
 import type { SessionState } from '../../session-state.js';
 import { memorySummaryMode } from '../../session-summary.js';
 import { makeSyncBlock } from '../../sync-block.js';
@@ -478,6 +483,11 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
   // (Stop, a different process), this warms the shared ~/.origin/pricing.json
   // cache for it, and there is a bundled default when the cache is cold.
   if (connected) {
+    // OR-108 (D1): warm the RhodeCode governance cache the note writers read
+    // (rhodecode-governance.ts); only when stale, never awaited.
+    void import('../../rhodecode-governance.js')
+      .then((gov) => gov.refreshRhodeCodeGovernance({ fetchHosts: (ms) => api.rhodeCodeGovernance(ms), timeoutMs: 3_000 }))
+      .catch(() => { /* the cached answer stands */ });
     void api.getPricing().then(({ pricing }) => {
       if (pricing && typeof pricing === 'object') {
         setActivePricing(pricing as Record<string, { input: number; output: number }>);
@@ -522,6 +532,7 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
   let repoPath: string = discoveredRoot || hookCwd; // fall back to cwd for non-git projects
   let allRepoPaths: string[] | undefined;
   let isNonGitProject = false;
+  let nonGitVcs: NonGitVcsRoot | null = null;
   if (!discoveredRoot) {
     // Check for multi-repo workspace (multiple git repos as subdirectories)
     const discovered = discoverAllGitRoots(hookCwd);
@@ -533,7 +544,13 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
       // Non-git project: track session with basic data (no diffs/branches)
       isNonGitProject = true;
       repoPath = hookCwd;
-      debugLog('session-start', 'non-git project, tracking without git data', { hookCwd });
+      // OR-70 R8: a Mercurial repository or a Subversion working copy is a
+      // repository too — its session is tracked at that root (the hg commit
+      // hook and the svn commit capture find it there). isNonGitProject stays
+      // true so every Git-only step below is skipped, as before.
+      nonGitVcs = findNonGitVcsRoot(hookCwd);
+      if (nonGitVcs) repoPath = nonGitVcs.root;
+      debugLog('session-start', 'non-git project, tracking without git data', { hookCwd, vcs: nonGitVcs?.vcs, repoPath });
     }
   }
   // Multi-repo support: if cwd itself is NOT a git repo but discoverGitRoot found one
@@ -572,7 +589,9 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
   // from a repo SUBDIR that resolves to that repo.) This generalizes the
   // earlier openclaw-container / filesystem-root special cases into the one
   // rule the user asked for: no git repo → no session.
-  if (isNonGitProject && !allRepoPaths) {
+  // OR-70 R8: …except a Mercurial repository or a Subversion working copy,
+  // which has commits to attribute. A directory under no VCS still gets none.
+  if (isNonGitProject && !allRepoPaths && !nonGitVcs) {
     debugLog('session-start', 'skip: directory is not a git repository (no session)', { repoPath, agentSlug });
     return;
   }
@@ -1358,7 +1377,12 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
 
   // Extract git remote origin URL for smarter repo matching on the API side
   let repoUrl = '';
-  try {
+  if (nonGitVcs) {
+    // OR-70 R9: an hg clone / svn working copy reports its remote too, or the
+    // server cannot route the session to the org whose RhodeCode serves it.
+    repoUrl = (await nonGitVcsRemoteUrl(nonGitVcs)) || '';
+    debugLog('session-start', 'non-git remote url', { vcs: nonGitVcs.vcs, repoUrl });
+  } else try {
     repoUrl = execFileSync('git', ['remote', 'get-url', 'origin'], { windowsHide: true, cwd: repoPath, encoding: 'utf-8' as const, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'] }).trim();
     debugLog('session-start', 'git remote origin url', { repoUrl });
   } catch {
@@ -1517,6 +1541,9 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
     let budgetRefusedReason: string | undefined;
     // Scoped SOFT-cap breach — warn-only (amber banner, no lockout).
     let budgetWarnReason: string | undefined;
+    // This CLI predates line-level attribution (server's `cli.belowMinimum`,
+    // OR-57). Warn-only: capture goes on, commits are commit-level.
+    let cliBelowMinNotice: string | null = null;
     // Why session/start failed and the session stayed local (persisted on the
     // state so `origin status` reports the REAL reason, not a canned string).
     let syncBlock: import('../../sync-block.js').SyncBlock | undefined;
@@ -1599,6 +1626,9 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
             `${budgetWarnReason}. Work continues (soft limit) — mind the spend.`,
           );
         }
+        // Read from the response already in hand — no extra request.
+        cliBelowMinNotice = lineAttributionNoticeFromStart((result as any).cli, cliVersion());
+        if (cliBelowMinNotice) process.stderr.write(`[origin] ${cliBelowMinNotice}\n`);
         debugLog('session-start', 'api returned', { sessionId, deduped: !!result.startedAt, verboseCapture, budgetBlocked: !!startBudget?.blocked, budgetWarning: !!startBudget?.warning });
         // Started by `origin issue start` in this checkout? Link the new
         // session to that issue (one-shot; see issue-link.ts). A stat when
@@ -1723,6 +1753,7 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
       prompts: [],
       ...(apiSessionStartedAt && { sessionStartedAt: apiSessionStartedAt }),
       repoPath,
+      ...(nonGitVcs && { vcs: nonGitVcs.vcs }),
       canonicalRepoPath,
       lastCwd: hookCwd,
       headShaAtStart: sessionStartHead,
@@ -2073,6 +2104,9 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
     } else if (budgetWarnReason) {
       systemMsg += buildBudgetWarningBanner(budgetWarnReason) + '\n\n';
     }
+    if (cliBelowMinNotice) {
+      systemMsg += cliBelowMinNotice + '\n\n';
+    }
     if (agentSystemPrompt) {
       systemMsg += agentSystemPrompt + '\n\n';
     }
@@ -2114,6 +2148,7 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
       // context-variant.ts.
       const repoContext = !variantAllowsRepoContext() ? null : assembleRepoContext({
         brief: safeCtx(() => buildRepoBriefContext(repoPath)),
+        codemap: safeCtx(() => buildCodeMapContext(repoPath)),
         attribution: safeCtx(() => buildAttributionContext(repoPath)),
         // Prefer the LLM continuation brief (what recent sessions DID + what's
         // in flight); fall back to the deterministic distillation offline.
@@ -2146,6 +2181,8 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
     // P1: if the brief is missing/stale, generate it in the BACKGROUND for the
     // next session (debounced, gated, non-blocking — never runs the LLM here).
     try { maybeSpawnBriefGeneration(repoPath); } catch { /* best-effort */ }
+    // Code map: same shape — a detached background build when HEAD/worktree changed since the last snapshot.
+    try { maybeSpawnCodeMapBuild(repoPath); } catch { /* best-effort */ }
 
     // Inject the Origin authoring framework — short prompt telling the
     // agent to emit structured `[Origin: …]` markers as it works so the
@@ -2206,6 +2243,9 @@ export async function handleSessionStart(input: Record<string, any>, agentSlug?:
       process.stdout.write(buildBudgetBanner(budgetRefusedReason) + '\n');
     } else if (agentSlug === 'codex' && budgetWarnReason) {
       process.stdout.write(buildBudgetWarningBanner(budgetWarnReason) + '\n');
+    }
+    if (!payload && agentSlug === 'codex' && cliBelowMinNotice) {
+      process.stdout.write(cliBelowMinNotice + '\n');
     }
     // Make the preamble VISIBLE for the agents that don't render stdout as a
     // banner (everyone but Gemini) — see emitVisiblePreamble.

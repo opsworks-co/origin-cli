@@ -40,7 +40,7 @@ export interface TaskQueueDeps {
   sessionClaims?: (workRoot: string, sessionId: string) => Array<{ repoId: string; shortId: string; claimToken: string; leaseExpiresAt: string }>;
   dropSessionClaim?: (workRoot: string, sessionId: string, repoId: string, shortId: string) => void;
   /** add_todo's note writer (memory-write.ts addTodoTool). */
-  addTodo?: (args: { text?: unknown; repo_path?: unknown }) => { id?: string; text?: string; error?: string; [k: string]: unknown };
+  addTodo?: (args: { text?: unknown; priority?: unknown; description?: unknown; type?: unknown; repo_path?: unknown }) => { id?: string; text?: string; error?: string; [k: string]: unknown };
 }
 
 /** adoptedFrom: the session file a Start run's claim came from, to drop it once the claim ends. */
@@ -119,8 +119,11 @@ export function createTaskQueue(deps: TaskQueueDeps) {
     };
   }
 
-  function offlineTodos(repoRoot: string) {
-    return safe(() => deps.openTodos(repoRoot), []).map((t) => ({ id: t.id, text: t.text, ...(t.pending ? { pendingClosure: true } : {}) }));
+  /** maxPriority: only TODOs tagged this urgent or more (`P2 …`); an untagged one is P3, the issue default. */
+  function offlineTodos(repoRoot: string, maxPriority = 4) {
+    return safe(() => deps.openTodos(repoRoot), [])
+      .map((t) => ({ id: t.id, text: t.text, priority: Number(t.text.trim().match(/^\[?P([1-4])\]?(?:\s*[:—–-]\s*|\s+)\S/i)?.[1] ?? 3), ...(t.pending ? { pendingClosure: true } : {}) }))
+      .filter((t) => t.priority <= maxPriority);
   }
 
   /**
@@ -175,16 +178,20 @@ export function createTaskQueue(deps: TaskQueueDeps) {
 
   // ─── list_tasks ────────────────────────────────────────────────────────────
 
-  async function listTasks(args: { state?: unknown; limit?: unknown; repo_path?: unknown }) {
+  async function listTasks(args: { state?: unknown; limit?: unknown; max_priority?: unknown; repo_path?: unknown }) {
     const w = await where(args.repo_path);
     if ('error' in w) return w;
     const state = args.state === 'claimed' || args.state === 'all' ? args.state : 'ready';
     const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.min(50, Math.floor(args.limit)) : 20;
+    if (args.max_priority !== undefined && args.max_priority !== null && ![1, 2, 3, 4].includes(Number(args.max_priority))) {
+      return { error: 'max_priority must be 1 (critical), 2 (high), 3 (normal) or 4 (low)' };
+    }
+    const maxPriority = args.max_priority == null ? 4 : Number(args.max_priority);
     adopt(w);
     if (w.repoId) {
       try {
         await renewHeld(w.repoId);
-        const rows = await deps.request(issuesPath(w.repoId, `/queue?state=${state}&limit=${limit}`));
+        const rows = await deps.request(issuesPath(w.repoId, `/queue?state=${state}&limit=${limit}${maxPriority < 4 ? `&maxPriority=${maxPriority}` : ''}`));
         return {
           state,
           tasks: (Array.isArray(rows) ? rows : []).map((r: any) => ({
@@ -205,7 +212,7 @@ export function createTaskQueue(deps: TaskQueueDeps) {
       offline: true,
       reason: w.offline,
       note: 'These are the open TODOs from the repo memory note. Nobody\'s claims are visible offline.',
-      tasks: offlineTodos(w.repoRoot).slice(0, limit),
+      tasks: offlineTodos(w.repoRoot, maxPriority).slice(0, limit),
     };
   }
 
@@ -342,11 +349,11 @@ export function createTaskQueue(deps: TaskQueueDeps) {
 
   // ─── add_todo ──────────────────────────────────────────────────────────────
 
-  async function addTodo(args: { text?: unknown; repo_path?: unknown }) {
+  async function addTodo(args: { text?: unknown; priority?: unknown; description?: unknown; type?: unknown; repo_path?: unknown }) {
     if (!deps.addTodo) return { error: 'add_todo is not available' };
     const r = safe(() => deps.addTodo!(args), { error: 'could not record the TODO' } as ReturnType<NonNullable<TaskQueueDeps['addTodo']>>);
     if (r.error || !r.id || !r.text) return r;
-    return { ...r, live: await publishTodo(args.repo_path, r.id, r.text) };
+    return { ...r, live: await publishTodo(args.repo_path, r.id, r.text, { description: r.description, type: r.type }) };
   }
 
   /**
@@ -355,7 +362,7 @@ export function createTaskQueue(deps: TaskQueueDeps) {
    * updates this row rather than adding a second.
    * Unreachable, unknown repo, not signed in: the note alone, never an error.
    */
-  async function publishTodo(repoPathArg: unknown, id: string, text: string): Promise<Record<string, unknown>> {
+  async function publishTodo(repoPathArg: unknown, id: string, text: string, card: { description?: unknown; type?: unknown } = {}): Promise<Record<string, unknown>> {
     const w = await where(repoPathArg);
     if ('error' in w) return { listed: false, reason: w.error };
     if (!w.repoId) return { listed: false, offline: true, reason: w.offline, note: 'Other agents see it once the memory note is pushed and imported.' };
@@ -367,6 +374,8 @@ export function createTaskQueue(deps: TaskQueueDeps) {
           // The server derives the key itself; sending ours makes a drift
           // between todoClosureKey and its todoKey a 400 instead of a duplicate.
           source: 'memory', text, shortId: id, sourceKey: todoClosureKey(text),
+          ...(typeof card.description === 'string' && card.description ? { description: card.description } : {}),
+          ...(typeof card.type === 'string' && card.type ? { type: card.type } : {}),
           ...(s?.agentSessionId ? { sessionId: s.agentSessionId } : {}),
           ...(s?.agentSlug ? { agentSlug: s.agentSlug } : {}),
         }),

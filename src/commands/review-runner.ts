@@ -12,7 +12,10 @@
 //
 // It also launches the issues the Orchestrator hands to a local agent in live
 // mode (orchestrator-launch.ts): `origin issue start --background` in the
-// repo's checkout, which returns as soon as the agent is going.
+// repo's checkout, which returns as soon as the agent is going — and the
+// issues someone started on this machine from the web's Start menu, the same
+// way (apps/api services/issue-run-queue.ts). Its hello says which coding
+// agents are installed and signed in here, which is what that menu offers.
 //
 // `--once` drains one run and exits (cron, CI); otherwise it polls (default
 // 15 s), restarting itself on upgrade like the bake-off runner. `--parallel n`
@@ -37,9 +40,16 @@ import { deriveRepoFullName } from './benchmark-bakeoff.js';
 import { candidateCheckouts, knownCheckouts, remoteUrl } from '../url-handler.js';
 import { canonicalRoot } from './issue-start.js';
 import { defaultReviewRunDeps, runOneReview, type ReviewRunDeps, type ReviewRunOutcome } from './review-run.js';
-import { launchOrchestratorRun, type ClaimedOrchestratorRun, type LaunchResult } from './orchestrator-launch.js';
+import { launchIssueRun, launchOrchestratorRun, type ClaimedIssueRun, type ClaimedOrchestratorRun, type LaunchResult } from './orchestrator-launch.js';
 import { localCheckEnv, runLocalCheck, runnerHostFromEnv, runShellCommand, type ClaimedLocalCheck, type LocalCheckReport } from './local-ci.js';
+import { revertForRunner, type RevertPatch, type RevertResult } from './revert-prompt.js';
+import {
+  dockerAvailable, execProgram, linuxOwner, readContainerLimits, runPipelineJob, runnerCapabilities,
+  type ClaimedPipelineJob, type ContainerLimits, type PipelineJobReport, type RunnerCapability,
+} from './pipeline-job.js';
 import { getCurrentVersion, shouldRestartForUpgrade } from '../version-check.js';
+import { RUNNER_UPGRADE_MS, RUNNER_UPGRADE_WAIT_MS, defaultSelfUpgradeDeps, selfUpgrade, upgradeReport, type RunnerUpgradeReport, type SelfUpgradeResult } from '../runner-self-upgrade.js';
+import { cloneAskedRepos, defaultAddReposDeps, rememberedRepos, type AddReposDeps, type AskedRepo, type CloneError } from './runner-add-repos.js';
 import {
   installReviewRunnerService, reviewRunnerServiceStatus, serviceLogFile, serviceSpec, uninstallReviewRunnerService,
   type ServiceSpec, type ServiceStatus,
@@ -103,6 +113,11 @@ export interface ReviewRunnerOptions {
    * owns it after that, so later hellos carrying it change nothing.
    */
   scope?: string;
+  /** `--ci-shell`: also run .origin/ci.yml jobs that have no `image`, straight on this machine's shell. */
+  ciShell?: boolean;
+  /** `--ci-cpus <n>` / `--ci-memory <size>`: caps for each pipeline job's container. */
+  ciCpus?: string;
+  ciMemory?: string;
 }
 
 export interface ReviewRunnerDeps {
@@ -123,26 +138,62 @@ export interface ReviewRunnerDeps {
    * RUNNER_HELLO_MS. Absent, or failing (an older server), the runner keeps
    * --parallel.
    */
-  hello?: (data: RunnerHello) => Promise<{ slots?: number; scope?: string } | null>;
+  hello?: (data: RunnerHello) => Promise<HelloAnswer | null>;
+  /**
+   * Settings → Runners → Add repos: clones what the hello's `clone` lists
+   * (runner-add-repos.ts). Absent: the runner ignores the list.
+   */
+  addRepos?: AddReposDeps;
+  /** Checkouts Add repos cloned before, watched alongside --repo or the discovered ones. */
+  remembered?: () => string[];
   /** Says this process is still driving its run, every RUNNER_HEARTBEAT_MS while one runs. */
   heartbeat?: (data: { machineId: string; instance: string }) => Promise<unknown>;
   /** Runs one claimed run in `cwd`; the seam tests replace. */
   runReview: (runId: string, cwd: string) => Promise<ReviewRunOutcome>;
   /** Local CI: claim a queued test command (null when none) — polled before reviewer runs. */
-  claimLocal?: (data: { machineId: string; repos: string[] }) => Promise<{ check: ClaimedLocalCheck | null }>;
+  claimLocal?: (data: { machineId: string; repos: string[]; capabilities?: RunnerCapability[] }) => Promise<{ check: ClaimedLocalCheck | ClaimedPipelineJob | null }>;
   /** Runs one claimed local check in `cwd` and reports it. */
   runLocal?: (check: ClaimedLocalCheck, cwd: string) => Promise<LocalCheckReport>;
+  /** What this runner can run of .origin/ci.yml jobs, sent with each claim (pipeline-job.ts); unset, it gets none. */
+  capabilities?: RunnerCapability[];
+  /** Runs one claimed pipeline job in `cwd` and reports it. */
+  runPipeline?: (job: ClaimedPipelineJob, cwd: string, limits: ContainerLimits) => Promise<PipelineJobReport>;
+  /** Container caps for pipeline jobs (--ci-cpus / --ci-memory). */
+  containerLimits?: ContainerLimits;
   /** The Orchestrator's live mode: claim a queued issue for a local agent (null when none). */
   claimOrchestrator?: (data: { machineId: string; repos: string[] }) => Promise<{ run: ClaimedOrchestratorRun | null }>;
   /** Launches a claimed issue in `cwd` (`origin issue start --background`). */
   launchOrchestrator?: (run: ClaimedOrchestratorRun, cwd: string) => Promise<LaunchResult>;
   /** Tells the server how the launch went. */
   reportOrchestrator?: (runId: string, data: LaunchResult) => Promise<unknown>;
+  /** The Start menu: claim an issue run someone queued for this machine (null when none). */
+  claimIssue?: (data: { machineId: string; repos: string[]; raceArms?: boolean; models?: boolean }) => Promise<{ run: ClaimedIssueRun | null }>;
+  /** Launches it in `cwd` (`origin issue start --background --run-id`). */
+  launchIssue?: (run: ClaimedIssueRun, cwd: string) => Promise<LaunchResult>;
+  /** Tells the server how that launch went. */
+  reportIssue?: (runId: string, data: LaunchResult) => Promise<unknown>;
+  /** "Switch off" on the dashboard: claim a revert run its asker queued for their runner (null when none). */
+  claimRevert?: (data: { machineId: string; repos: string[] }) => Promise<{ run: ClaimedRevertRun | null }>;
+  /** Builds the revert branch in `cwd` and pushes it (revert-prompt.ts revertForRunner). */
+  runRevert?: (cwd: string, patch: RevertPatch) => RevertResult;
+  /** Tells the server how the revert went; a pushed branch gets its pull request there. */
+  reportRevert?: (runId: string, data: RevertRunReport) => Promise<unknown>;
+  /** The coding agents here, for the hello (Start menu); re-checked every RUNNER_AGENTS_MS. */
+  agents?: () => Promise<RunnerAgentReport[]>;
   /** The checkouts to consider when no --repo is given (defaults to this machine's). */
   discover: () => string[];
   sleep: (ms: number) => Promise<void>;
   /** The on-disk CLI version, re-read between polls (self-restart on upgrade). */
   version: () => string | null;
+  /**
+   * Install a newer CLI when one is out (runner-self-upgrade.ts). Asked every
+   * RUNNER_UPGRADE_MS, only while no worker is on a run; while it waits for
+   * issue runs still going, every minute, and no new issue run is taken until
+   * it is in; the restart onto the
+   * new binary is the same one a hand-run `origin upgrade` causes. Absent: the
+   * runner upgrades only when someone runs `origin upgrade` on the machine.
+   */
+  selfUpgrade?: () => Promise<SelfUpgradeResult>;
   exit: (code: number) => void;
   /**
    * Another worker for --parallel: its own process-like `instance` (the
@@ -162,7 +213,40 @@ export interface RunnerHello {
   mode: 'all' | 'no_local_ci' | 'local_ci_only';
   repos: string[];
   scope?: 'mine' | 'workspace';
+  /** The coding agents here, when checked. */
+  agents?: RunnerAgentReport[];
+  /** Add repos clones that failed since the last hello. */
+  cloneErrors?: CloneError[];
+  /** Why it is not keeping its own CLI current; null once it is. Absent until the first check. */
+  upgrade?: RunnerUpgradeReport | null;
 }
+
+/** What the server answers a hello: runs at once, scope, and the repos Add repos asked for. */
+export interface HelloAnswer {
+  slots?: number;
+  scope?: string;
+  clone?: AskedRepo[];
+}
+
+/** The hello's `clone` list, dropping what isn't well formed. Pure. */
+export function askedRepos(res: { clone?: unknown } | null | undefined): AskedRepo[] {
+  if (!Array.isArray(res?.clone)) return [];
+  return (res.clone as unknown[]).filter((x): x is AskedRepo => !!x && typeof (x as any).name === 'string' && typeof (x as any).url === 'string' && (x as any).name.length > 0)
+    .slice(0, 50);
+}
+
+/** One coding agent as the hello reports it: what the web's Start menu offers on this machine. */
+export interface RunnerAgentReport {
+  agent: string;
+  usable: boolean;
+  problem: string | null;
+}
+
+/** The agents an issue can be started with on a runner (issue-start's ISSUE_AGENTS, less print). */
+export const RUNNER_ISSUE_AGENTS = ['claude', 'codex', 'gemini', 'cursor', 'copilot', 'antigravity'] as const;
+
+/** How often the hello's agent report is re-checked: each check runs every agent's status command. */
+export const RUNNER_AGENTS_MS = 15 * 60_000;
 
 /** --scope as the server names it, or undefined when absent or not one of the two. Pure. */
 export function runnerScopeFlag(raw: string | undefined): RunnerHello['scope'] {
@@ -270,9 +354,20 @@ export async function defaultReviewRunnerDeps(): Promise<ReviewRunnerDeps> {
     log: (l) => console.log(l),
     claim: (data) => api.claimReviewRun(data) as Promise<{ run: ClaimedReviewRun | null }>,
     heartbeat: (data) => api.heartbeatReviewRunner(data),
-    hello: (data) => api.runnerHello({ ...data, host: runnerHostFromEnv(process.env) }) as Promise<{ slots?: number; scope?: string } | null>,
+    hello: (data) => api.runnerHello({ ...data, host: runnerHostFromEnv(process.env) }) as Promise<HelloAnswer | null>,
+    addRepos: defaultAddReposDeps((dir) => checkoutsToWatch([dir], dir, () => [])[0] ?? null, (l) => console.log(chalk.cyan(l))),
+    remembered: rememberedRepos,
     runReview: (runId, cwd) => runOneReview(runId, {}, { ...base, cwd, runnerInstance: instance } as ReviewRunDeps),
-    claimLocal: (data) => api.claimLocalCheck({ ...data, host: runnerHostFromEnv(process.env) }) as Promise<{ check: ClaimedLocalCheck | null }>,
+    claimLocal: (data) => api.claimLocalCheck({ ...data, host: runnerHostFromEnv(process.env) }) as Promise<{ check: ClaimedLocalCheck | ClaimedPipelineJob | null }>,
+    runPipeline: (job, cwd, limits) => runPipelineJob(job, cwd, {
+      log: (l) => console.log(l),
+      report: (id, data) => api.reportLocalCheck(id, data as unknown as Record<string, unknown>),
+      progress: (id, data) => api.reportPipelineProgress(id, data),
+      exec: execProgram,
+      env: process.env,
+      limits,
+      owner: linuxOwner(),
+    }),
     runLocal: (check, cwd) => runLocalCheck(check, cwd, {
       log: (l) => console.log(l),
       report: (id, data) => api.reportLocalCheck(id, data as unknown as Record<string, unknown>),
@@ -282,12 +377,84 @@ export async function defaultReviewRunnerDeps(): Promise<ReviewRunnerDeps> {
     claimOrchestrator: (data) => api.claimOrchestratorRun(data) as Promise<{ run: ClaimedOrchestratorRun | null }>,
     launchOrchestrator: (run, cwd) => launchOrchestratorRun(run, cwd, [process.execPath, path.resolve(process.argv[1] || '')]),
     reportOrchestrator: (runId, data) => api.reportOrchestratorLaunch(runId, data),
+    claimIssue: (data) => api.claimIssueRun(data) as Promise<{ run: ClaimedIssueRun | null }>,
+    launchIssue: (run, cwd) => launchIssueRun(run, cwd, [process.execPath, path.resolve(process.argv[1] || '')]),
+    reportIssue: (runId, data) => api.reportIssueRunLaunch(runId, data),
+    claimRevert: (data) => api.claimRevertRun(data) as Promise<{ run: ClaimedRevertRun | null }>,
+    runRevert: (cwd, patch) => revertForRunner(cwd, patch),
+    reportRevert: (runId, data) => api.reportRevertRun(runId, data),
+    agents: async () => {
+      const { checkAgents, defaultProbeDeps } = await import('../agent-setup.js');
+      const report = await checkAgents(defaultProbeDeps(), RUNNER_ISSUE_AGENTS);
+      return report.agents.map((a) => ({ agent: a.agent, usable: a.usable, problem: a.problem }));
+    },
     discover: () => [...candidateCheckouts(), ...knownCheckouts()],
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     version: getCurrentVersion,
+    selfUpgrade: () => selfUpgrade(defaultSelfUpgradeDeps()),
     exit: (code) => process.exit(code),
     worker,
   };
+}
+
+// Refusals of the revert claim already said in the log, so one is said once per process.
+const saidRevertRefusal = new Set<string>();
+
+/** A revert run this runner took: the repo it is for and what to undo. */
+export interface ClaimedRevertRun { id: string; repoFullName: string; patch: RevertPatch }
+export interface RevertRunReport { machineId: string; ok: boolean; pushed: boolean; branch?: string; commitSha?: string; conflicts?: string[]; message?: string }
+
+/**
+ * One ask for revert work: "Switch off" on a prompt, queued on the dashboard
+ * by the person this runner belongs to. A few git commands — it builds the
+ * revert branch on the default branch and pushes it; the server opens the
+ * pull request — so it is asked for on its own beat, whatever the reviewer
+ * slots are doing. The asking itself is how the server knows this runner can
+ * take one. Never throws: an older server, or a blip, is "nothing to do".
+ */
+export async function revertCycle(checkouts: WatchedCheckout[], deps: ReviewRunnerDeps): Promise<'ran' | 'idle'> {
+  if (!deps.claimRevert || !deps.runRevert || !deps.reportRevert) return 'idle';
+  let run: ClaimedRevertRun | null = null;
+  try {
+    run = (await deps.claimRevert({ machineId: deps.machineId, repos: repoNamesOf(checkouts) }))?.run ?? null;
+  } catch (err: any) {
+    // An older server (404) or a blip is nothing to do. A refusal is worth one
+    // line: without it the dashboard's Switch off button just never appears.
+    const status = Number(err?.status);
+    const why = String(err?.serverError || err?.message || '');
+    if ((status === 401 || status === 403) && why && !saidRevertRefusal.has(why)) {
+      saidRevertRefusal.add(why);
+      deps.log(chalk.yellow(`  This runner cannot take "Switch off" from the dashboard: ${why}`));
+    }
+  }
+  if (!run) return 'idle';
+  const patch = run.patch;
+  const usable = !!patch && typeof patch.diff === 'string' && typeof patch.branchName === 'string' && Number.isInteger(patch.promptIndex);
+  deps.log(chalk.bold(`  ▶ switch off: ${usable ? `prompt #${patch.promptIndex + 1}` : 'a prompt'} on ${run.repoFullName}`));
+  const checkout = usable ? pickCheckout(run.repoFullName, checkouts) : null;
+  let result: RevertResult;
+  if (!usable) {
+    result = { ok: false, message: 'The server sent a revert with nothing to undo.' };
+  } else if (!checkout) {
+    result = { ok: false, message: `This runner has no checkout of ${run.repoFullName}.` };
+  } else {
+    try { result = deps.runRevert(checkout.path, run.patch); } catch (err: any) { result = { ok: false, message: String(err?.message || err) }; }
+  }
+  const pushed = result.ok && result.pushed === true;
+  deps.log(pushed ? chalk.green(`  ✓ pushed ${result.branch}`) : chalk.red(`  ✗ ${result.message.split('\n')[0]}`));
+  const report: RevertRunReport = {
+    machineId: deps.machineId, ok: pushed, pushed,
+    ...(pushed && result.branch ? { branch: result.branch } : {}),
+    ...(pushed && result.commitSha ? { commitSha: result.commitSha } : {}),
+    ...(result.conflicts?.length ? { conflicts: result.conflicts } : {}),
+    message: result.message,
+  };
+  try {
+    await deps.reportRevert(run.id, report);
+  } catch (err: any) {
+    deps.log(chalk.yellow(`  could not report the revert: ${err?.message || err}`));
+  }
+  return 'ran';
 }
 
 export type CycleResult = 'ran' | 'idle' | 'poll-failed';
@@ -320,13 +487,52 @@ export async function reviewRunnerCycle(checkouts: WatchedCheckout[], deps: Revi
       return 'ran';
     }
   }
+  // An issue someone started on this machine from the web's Start menu: the
+  // same launch, then the server follows the run it was queued as.
+  if (deps.claimIssue && deps.launchIssue && deps.reportIssue) {
+    let run: ClaimedIssueRun | null = null;
+    try {
+      // raceArms: a race arm is launched on its own branch (issueRunArgv).
+      run = (await deps.claimIssue({ machineId: deps.machineId, repos: repoNamesOf(checkouts), raceArms: true, models: true }))?.run ?? null;
+    } catch { /* an older server without the endpoint: fall through */ }
+    if (run) {
+      deps.log(chalk.bold(`  ▶ issue: ${run.shortId} with ${run.agent} on ${run.repoFullName}`));
+      const checkout = pickCheckout(run.repoFullName, checkouts);
+      const result: LaunchResult = checkout
+        ? await deps.launchIssue(run, checkout.path).catch((err: any) => ({ ok: false, output: String(err?.message || err) }))
+        : { ok: false, output: `no checkout of ${run.repoFullName} on ${deps.machineId}` };
+      deps.log(result.ok ? chalk.green(`  ✓ ${run.agent} started on ${run.shortId}`) : chalk.red(`  ✗ ${run.shortId}: ${result.output.split('\n').slice(-3).join(' ')}`));
+      try {
+        await deps.reportIssue(run.id, result);
+      } catch (err: any) {
+        deps.log(chalk.yellow(`  could not report ${run.shortId}: ${err?.message || err}`));
+      }
+      return 'ran';
+    }
+  }
   // A local check first: a fixed command, quick next to an agent's review.
   // A failed poll here (an older server without /api/ci/local) never stops the reviews.
   if (deps.claimLocal && deps.runLocal) {
-    let check: ClaimedLocalCheck | null = null;
+    let check: ClaimedLocalCheck | ClaimedPipelineJob | null = null;
     try {
-      check = (await deps.claimLocal({ machineId: deps.machineId, repos: repoNamesOf(checkouts) }))?.check ?? null;
+      check = (await deps.claimLocal({
+        machineId: deps.machineId, repos: repoNamesOf(checkouts), ...(deps.capabilities && deps.runPipeline ? { capabilities: deps.capabilities } : {}),
+      }))?.check ?? null;
     } catch { /* fall through to reviews */ }
+    if (check && 'kind' in check) {
+      deps.log(chalk.bold(`  ▶ ${check.name} on ${check.repoFullName}${check.prNumber ? `#${check.prNumber}` : ''}`));
+      const checkout = pickCheckout(check.repoFullName, checkouts);
+      if (!checkout || !deps.runPipeline) {
+        deps.log(chalk.red(`  ✗ ${checkout ? 'this runner does not run pipeline jobs' : `no checkout of ${check.repoFullName} here`}`));
+        return 'ran';
+      }
+      try {
+        await deps.runPipeline(check, checkout.path, deps.containerLimits ?? {});
+      } catch (err: any) {
+        deps.log(chalk.red(`  ✗ ${check.id.slice(0, 8)}: ${err?.message || err}`));
+      }
+      return 'ran';
+    }
     if (check) {
       deps.log(chalk.bold(`  ▶ ${check.name} on ${check.repoFullName}#${check.prNumber}`));
       const checkout = pickCheckout(check.repoFullName, checkouts);
@@ -388,11 +594,11 @@ export async function reviewRunnerCycle(checkouts: WatchedCheckout[], deps: Revi
 export function depsForRunnerMode(opts: ReviewRunnerOptions, d: ReviewRunnerDeps): { deps: ReviewRunnerDeps } | { error: string } {
   if (opts.localCiOnly && opts.localCi === false) return { error: '--local-ci-only and --no-local-ci cannot be used together.' };
   if (opts.localCi === false) {
-    const { claimLocal, runLocal, ...rest } = d;
+    const { claimLocal, runLocal, runPipeline, capabilities, ...rest } = d;
     return { deps: rest };
   }
   if (opts.localCiOnly) {
-    const { claimOrchestrator, launchOrchestrator, reportOrchestrator, worker, heartbeat, ...rest } = d;
+    const { claimOrchestrator, launchOrchestrator, reportOrchestrator, claimIssue, launchIssue, reportIssue, claimRevert, runRevert, reportRevert, agents, worker, heartbeat, ...rest } = d;
     return { deps: { ...rest, claim: async () => ({ run: null }) } };
   }
   return { deps: d };
@@ -406,8 +612,22 @@ export async function reviewRunnerCommand(opts: ReviewRunnerOptions = {}, deps?:
     base.exit(2);
     return;
   }
+  const limits = readContainerLimits(opts);
+  if ('error' in limits) {
+    base.log(chalk.red(limits.error));
+    base.exit(2);
+    return;
+  }
   const d = mode.deps;
-  const checkouts = checkoutsToWatch(opts.repo, d.cwd, d.discover);
+  if (d.claimLocal && d.runPipeline && !d.capabilities) {
+    d.capabilities = runnerCapabilities(dockerAvailable(), opts.ciShell === true);
+    d.containerLimits = limits.limits;
+  }
+  // Repos Add repos cloned earlier come along whether --repo names them or not.
+  const remembered = d.remembered?.() ?? [];
+  const checkouts = opts.repo && opts.repo.length > 0
+    ? checkoutsToWatch([...opts.repo, ...remembered], d.cwd, d.discover)
+    : checkoutsToWatch(undefined, d.cwd, () => [...d.discover(), ...remembered]);
   if (checkouts.length === 0) {
     d.log(chalk.red('No checkout to watch: run this inside a repo with an `origin` remote, or pass --repo <path>.'));
     d.exit(2);
@@ -418,6 +638,11 @@ export async function reviewRunnerCommand(opts: ReviewRunnerOptions = {}, deps?:
   d.log(chalk.bold('\nReviewer runner'));
   for (const c of checkouts) d.log(chalk.gray(`  ${c.fullName}  ${c.path}`));
   if (opts.localCiOnly) d.log(chalk.gray('  local checks only (--local-ci-only): no reviewer runs, no orchestrator issues'));
+  if (d.capabilities) {
+    const docker = d.capabilities.includes('docker');
+    const shell = d.capabilities.includes('shell');
+    d.log(chalk.gray(`  .origin/ci.yml jobs: ${docker ? 'in containers' : 'none in containers (docker not found)'}${shell ? ', and on this shell (--ci-shell)' : ''}`));
+  }
   else if (opts.localCi === false) d.log(chalk.gray('  no local checks (--no-local-ci): another runner takes them'));
   d.log(chalk.gray(opts.once ? '  single pass (--once)\n' : `  polling every ${intervalSec}s — Ctrl-C to stop\n`));
 
@@ -428,12 +653,30 @@ export async function reviewRunnerCommand(opts: ReviewRunnerOptions = {}, deps?:
   const helloData: RunnerHello = { machineId: d.machineId, version: startupVersion, parallel: flagSlots, mode: runnerMode(opts), repos: repoNamesOf(checkouts), ...(scope ? { scope } : {}) };
   let slots = flagSlots;
   let helloAt = 0;
+  let agentsAt = 0;
   let heard = false;
   const sayHello = async (): Promise<void> => {
     helloAt = Date.now();
     if (!d.hello) return;
-    let res: { slots?: number; scope?: string } | null = null;
+    if (d.agents && Date.now() - agentsAt >= RUNNER_AGENTS_MS) {
+      agentsAt = Date.now();
+      try { helloData.agents = await d.agents(); } catch { /* keep the last report */ }
+    }
+    let res: HelloAnswer | null = null;
     try { res = await d.hello(helloData); } catch { return; /* an older server, or a blip: keep what we have */ }
+    // Heard: the errors it carried are the server's now.
+    delete helloData.cloneErrors;
+    const asked = d.addRepos ? askedRepos(res) : [];
+    if (asked.length && d.addRepos) {
+      const { added, errors } = cloneAskedRepos(asked, new Set(repoNamesOf(checkouts).map((n) => n.toLowerCase())), d.addRepos);
+      checkouts.push(...added);
+      helloData.repos = repoNamesOf(checkouts);
+      if (errors.length) helloData.cloneErrors = errors;
+      // Say so now, not in a minute: the dashboard is waiting on it.
+      if (added.length || errors.length) {
+        try { res = await d.hello(helloData); delete helloData.cloneErrors; } catch { /* the next hello carries it */ }
+      }
+    }
     const next = slotsFromHello(res, slots);
     if (next !== slots || !heard) {
       d.log(chalk.cyan(next === 0
@@ -447,6 +690,7 @@ export async function reviewRunnerCommand(opts: ReviewRunnerOptions = {}, deps?:
 
   if (opts.once) {
     if (slots === 0) return;
+    await revertCycle(checkouts, d);
     const res = await reviewRunnerCycle(checkouts, d);
     if (res === 'idle') d.log(chalk.gray('  Nothing queued.'));
     if (res === 'poll-failed') d.exit(1);
@@ -463,11 +707,45 @@ export async function reviewRunnerCommand(opts: ReviewRunnerOptions = {}, deps?:
   const pool = d.worker ? (d.hello ? MAX_PARALLEL : flagSlots) : 1;
   if (!d.hello && pool > 1) d.log(chalk.gray(`  ${pool} reviewer runs at once\n`));
   let stop: number | null = null;
+  // Workers inside a cycle (a poll, or a run): a self-upgrade waits for none,
+  // and while it installs no worker starts one.
+  let busy = 0;
+  let upgrading = false;
+  let upgradeAt = 0;
+  // A newer CLI is out but issue runs are still going: take no new one, so
+  // the wait ends. A queued run keeps waiting for the restarted runner.
+  let upgradeWaits = false;
   const loop = async (index: number, make: () => ReviewRunnerDeps): Promise<void> => {
     let consecutivePollFailures = 0;
     let wd: ReviewRunnerDeps | null = null;
     while (stop === null) {
+      if (upgrading) { await d.sleep(1000); continue; }
       if (index === 0 && Date.now() - helloAt >= RUNNER_HELLO_MS) await sayHello();
+      if (index === 0 && d.selfUpgrade && busy === 0 && Date.now() - upgradeAt >= RUNNER_UPGRADE_MS) {
+        upgradeAt = Date.now();
+        upgrading = true;
+        let r: SelfUpgradeResult;
+        try { r = await d.selfUpgrade(); } catch { r = { kind: 'unknown' }; } finally { upgrading = false; }
+        // The next hello carries it (Settings → Runners).
+        const report = upgradeReport(r);
+        if (JSON.stringify(report) !== JSON.stringify(helloData.upgrade)) {
+          helloData.upgrade = report;
+          if (r.kind !== 'upgraded') helloAt = 0;
+        }
+        if (r.kind === 'failed') d.log(chalk.yellow(`  Could not upgrade the CLI ${r.from} → ${r.to}: ${r.why}`));
+        if (r.kind === 'waiting') {
+          if (!upgradeWaits) d.log(chalk.gray(`  CLI ${r.to} is out; upgrading once ${r.runs.length === 1 ? `the run on ${r.runs[0]} ends` : `${r.runs.length} issue runs end`}. No new issue run is taken until then.`));
+          upgradeWaits = true;
+          upgradeAt = Date.now() - RUNNER_UPGRADE_MS + RUNNER_UPGRADE_WAIT_MS;
+        } else {
+          upgradeWaits = false;
+        }
+        if (r.kind === 'upgraded') {
+          d.log(chalk.cyan(`  Upgraded the CLI ${r.from} → ${r.to} — restarting onto the new binary.`));
+          if (stop === null) stop = 0;
+          return;
+        }
+      }
       if (index >= slots) {
         // Paused, or more loops than slots. Loop 0 still notices an upgrade.
         if (index === 0 && shouldRestartForUpgrade(startupVersion, d.version())) {
@@ -478,7 +756,9 @@ export async function reviewRunnerCommand(opts: ReviewRunnerOptions = {}, deps?:
         continue;
       }
       wd ??= make();
-      const res = await reviewRunnerCycle(checkouts, wd);
+      busy++;
+      let res: Awaited<ReturnType<typeof reviewRunnerCycle>>;
+      try { res = await reviewRunnerCycle(checkouts, upgradeWaits && wd.claimIssue ? { ...wd, claimIssue: undefined } : wd); } finally { busy--; }
       if (res === 'poll-failed') {
         consecutivePollFailures++;
         if (consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
@@ -505,11 +785,24 @@ export async function reviewRunnerCommand(opts: ReviewRunnerOptions = {}, deps?:
       if (res !== 'ran') await d.sleep(intervalSec * 1000);
     }
   };
+  // Reverts on their own beat: asked for every interval while the runner is
+  // not paused, whatever the reviewer loops are busy with. It counts as busy
+  // while it runs, so a self-upgrade never lands in the middle of one.
+  const revertLoop = async (): Promise<void> => {
+    if (!d.claimRevert) return;
+    while (stop === null) {
+      if (!upgrading && slots > 0) {
+        busy++;
+        try { await revertCycle(checkouts, d); } finally { busy--; }
+      }
+      await d.sleep(intervalSec * 1000);
+    }
+  };
   const makeExtra = (): ReviewRunnerDeps => {
-    const { claimOrchestrator, launchOrchestrator, reportOrchestrator, claimLocal, runLocal, ...rest } = d;
+    const { claimOrchestrator, launchOrchestrator, reportOrchestrator, claimIssue, launchIssue, reportIssue, claimLocal, runLocal, ...rest } = d;
     return { ...rest, ...d.worker!() } as ReviewRunnerDeps;
   };
-  await Promise.all([loop(0, () => d), ...Array.from({ length: pool - 1 }, (_, i) => loop(i + 1, makeExtra))]);
+  await Promise.all([loop(0, () => d), ...Array.from({ length: pool - 1 }, (_, i) => loop(i + 1, makeExtra)), revertLoop()]);
   d.exit(stop ?? 0);
 }
 
@@ -587,14 +880,17 @@ export async function reviewRunnerServiceAction(sub: string, opts: ReviewRunnerO
   for (const c of checkouts) deps.log(chalk.gray(`  ${c.fullName}  ${c.path}`));
   deps.log(chalk.gray(`  log: ${serviceLogFile()}`));
   deps.log(chalk.gray(platform === 'darwin'
-    ? '  It starts at login and restarts itself after an upgrade. `origin review runner status` / `uninstall`.'
-    : '  It restarts itself after an upgrade; `loginctl enable-linger` keeps it running while you are logged out. `origin review runner status` / `uninstall`.'));
+    ? '  It starts at login and keeps its CLI up to date by itself. `origin review runner status` / `uninstall`.'
+    : '  It keeps its CLI up to date by itself; `loginctl enable-linger` keeps it running while you are logged out. `origin review runner status` / `uninstall`.'));
 }
 
 export async function reviewRunnerAction(action: string | undefined, opts: ReviewRunnerOptions & { clone?: string[]; dir?: string } = {}): Promise<void> {
   if (action === 'setup') {
     const { runnerSetupCommand } = await import('./review-runner-setup.js');
     await runnerSetupCommand(opts);
+  } else if (action === 'use-runner-key') {
+    const { useRunnerKeyCommand } = await import('./runner-key.js');
+    await useRunnerKeyCommand({ revokeOld: (opts as any).revokeOld });
   } else if (action) await reviewRunnerServiceAction(action, opts);
   else await reviewRunnerCommand(opts);
 }

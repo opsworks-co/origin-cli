@@ -311,3 +311,14 @@ describe('cleanPrompt — system-injected envelope filtering', () => {
     expect(parseTranscript(file).prompts).toEqual(['try again', 'try again']);
   });
 });
+
+describe('cleanPrompt — Claude desktop pasted_content', () => {
+  it('unwraps pasted text, keeping the words and their line breaks', () => {
+    const pasted = '1. Only analyse and review.\n2. Keep token use low.';
+    const file = writeJsonl([
+      { type: 'user', message: { role: 'user', content: `<pasted_content id="577b">\n${pasted}\n</pasted_content>` } },
+      { type: 'user', message: { role: 'user', content: `look:\n<pasted_content id="9f"> ${pasted}` } },
+    ]);
+    expect(parseTranscript(file).prompts).toEqual([pasted, `look:\n ${pasted}`]);
+  });
+});

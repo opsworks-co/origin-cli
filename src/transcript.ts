@@ -1744,6 +1744,11 @@ export function cleanPrompt(text: string): string | null {
     // shows literal "<user_query> make little change and commit </user_query>"
     // instead of the user's actual text.
     .replace(/<user_query>([\s\S]*?)<\/user_query>/g, '$1')
+    // The Claude desktop app wraps pasted text in
+    // `<pasted_content id="…">…</pasted_content>`; the dashboard showed the
+    // raw opening tag at the top of the prompt. The text inside is the user's,
+    // so only the tags go, each on its own (a 1000-char clip drops the closer).
+    .replace(/<\/?pasted_content\b[^>]*>/gi, '')
     // Cursor prepends a <timestamp>...</timestamp> tag with the local time
     // to every user prompt in its agent-transcripts JSONL. Drop it — the
     // dashboard already shows the prompt's createdAt next to the turn

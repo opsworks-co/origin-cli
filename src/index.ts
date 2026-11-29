@@ -89,6 +89,7 @@ const resumeCommand = lazy(() => import('./commands/resume.js'), 'resumeCommand'
 const shareCommand = lazy(() => import('./commands/share.js'), 'shareCommand');
 const blameCommand = lazy(() => import('./commands/blame.js'), 'blameCommand');
 const scrubNotesCommand = lazy(() => import('./commands/scrub-notes.js'), 'scrubNotesCommand');
+const notesScrubCommand = lazy(() => import('./commands/scrub-notes.js'), 'notesScrubCommand');
 const pushMetadataCommand = lazy(() => import('./commands/push-metadata.js'), 'pushMetadataCommand');
 const notesRepairCommand = lazy(() => import('./commands/notes-repair.js'), 'notesRepairCommand');
 const commitCommand = lazy(() => import('./commands/commit.js'), 'commitCommand');
@@ -116,6 +117,11 @@ const handoffClearCommand = lazy(() => import('./commands/handoff.js'), 'handoff
 const memoryShowCommand = lazy(() => import('./commands/memory.js'), 'memoryShowCommand');
 const memoryClearCommand = lazy(() => import('./commands/memory.js'), 'memoryClearCommand');
 const briefCommand = lazy(() => import('./commands/repo-brief.js'), 'briefCommand');
+const mapOverviewCommand = lazy(() => import('./commands/map.js'), 'mapOverviewCommand');
+const mapFindCommand = lazy(() => import('./commands/map.js'), 'mapFindCommand');
+const mapShowCommand = lazy(() => import('./commands/map.js'), 'mapShowCommand');
+const mapBuildCommand = lazy(() => import('./commands/map.js'), 'mapBuildCommand');
+const mapUploadCommand = lazy(() => import('./commands/map.js'), 'mapUploadCommand');
 const todoListCommand = lazy(() => import('./commands/todo.js'), 'todoListCommand');
 const todoDoneCommand = lazy(() => import('./commands/todo.js'), 'todoDoneCommand');
 const todoShowCommand = lazy(() => import('./commands/todo.js'), 'todoShowCommand');
@@ -130,6 +136,24 @@ const proxyStatusCommand = lazy(() => import('./commands/proxy.js'), 'proxyStatu
 const verifyCommand = lazy(() => import('./commands/verify.js'), 'verifyCommand');
 const verifyInstallCommand = lazy(() => import('./commands/verify-install.js'), 'verifyInstallCommand');
 const repairHooksCommand = lazy(() => import('./commands/repair-hooks.js'), 'repairHooksCommand');
+
+/**
+ * OR-51/OR-71: install or remove the Mercurial `commit`, `txnclose` and `post-graft` hooks when the current
+ * directory is in a Mercurial repository (not Git). True when it was one.
+ */
+async function syncHgHook(action: 'install' | 'remove'): Promise<boolean> {
+  try {
+    const hg = await import('./hg-attribution.js');
+    const root = hg.findHgRoot(process.cwd());
+    if (!root) return false;
+    const changed = action === 'install' ? hg.installHgHook(root, hg.originCommandForHook()) : hg.removeHgHook(root);
+    console.log(`  Mercurial hooks ${action === 'install' ? 'installed in' : 'removed from'} ${root}/.hg/hgrc${changed ? '' : ' (no change)'}`);
+    return true;
+  } catch (err: any) {
+    console.error(`  Could not update the Mercurial hooks: ${err?.message ?? err}`);
+    return true;
+  }
+}
 const ignoreListCommand = lazy(() => import('./commands/ignore.js'), 'ignoreListCommand');
 const ignoreAddCommand = lazy(() => import('./commands/ignore.js'), 'ignoreAddCommand');
 const ignoreRemoveCommand = lazy(() => import('./commands/ignore.js'), 'ignoreRemoveCommand');
@@ -251,7 +275,17 @@ program.command('enable')
   .option('--no-mcp', 'Skip registering the MCP server with detected agents')
   .option('--cloud', 'Add hooks to this repo so Claude Code cloud sessions are captured (commit them; they do nothing locally)')
   .option('--api-url <url>', 'With --cloud: the Origin server cloud sessions report to (default: your login\'s)')
-  .action((opts: any) => (opts.cloud ? enableCloudCommand({ apiUrl: opts.apiUrl }) : enableCommand(opts)));
+  .action(async (opts: any) => {
+    if (opts.cloud) return enableCloudCommand({ apiUrl: opts.apiUrl });
+    if (opts.local) {
+      // OR-51: `--local` in a Mercurial repository installs only its hg hook;
+      // the Git enable would stop at "Not inside a git repository".
+      const { findHgRoot } = await import('./hg-attribution.js');
+      if (findHgRoot(process.cwd())) { await syncHgHook('install'); return; }
+    }
+    await enableCommand(opts);
+    await syncHgHook('install');
+  });
 program.command('statusline')
   .description('Claude Code status line that saves plan limits (5-hour / weekly use) for the dashboard; set up by enable, runs your own status line after')
   .option('--install', 'Make Claude Code run this as its status line again after --uninstall (keeps your current one)')
@@ -268,6 +302,26 @@ program.command('git-credential', { hidden: true })
   .action(async (action: string) => {
     const m = await import('./commands/git-credential.js');
     await m.gitCredentialCommand(action);
+    // A stalled socket must not keep git waiting: leave once stdout is flushed.
+    process.stdout.write('', () => process.exit(0));
+  });
+program.command('runner-git-credential', { hidden: true })
+  .description("Internal: git credential helper for a runner's checkouts (written into a clone by runner setup)")
+  .argument('<action>', 'get, store or erase')
+  .action(async (action: string) => {
+    const m = await import('./runner-git-access.js');
+    let stdin = '';
+    if (action === 'get') { try { stdin = (await import('fs')).readFileSync(0, 'utf-8'); } catch { stdin = ''; } }
+    await m.runnerGitCredential(action, {
+      stdin,
+      out: (s) => process.stdout.write(s),
+      token: async (repo, host) => {
+        const { api } = await import('./api.js');
+        const r = await api.runnerGitToken(repo, host);
+        if (typeof r?.token !== 'string' || !r.token) return null;
+        return host ? { token: r.token, username: typeof r.username === 'string' ? r.username : undefined } : r.token;
+      },
+    });
     // A stalled socket must not keep git waiting: leave once stdout is flushed.
     process.stdout.write('', () => process.exit(0));
   });
@@ -327,7 +381,11 @@ benchmark.command('sync')
 program.command('disable')
   .description('Stop tracking: remove Origin\'s agent hooks and MCP server from this repo (or machine-wide with --global)')
   .option('-g, --global', 'Remove the machine-wide agent hooks in your home directory (~/.claude, ~/.cursor, ~/.gemini, ~/.codex, …) instead of this repo\'s')
-  .action(disableCommand);
+  .action(async (opts: any) => {
+    // OR-51: in a Mercurial repository only its `.hg/hgrc` hook is Origin's to remove.
+    if (!opts?.global && (await syncHgHook('remove'))) return;
+    await disableCommand(opts);
+  });
 program.command('link [slug]')
   .description('Link this repo to an Origin agent (set .origin.json)')
   .option('--clear', 'Remove agent mapping')
@@ -552,10 +610,15 @@ issue.command('start <id>')
   .option('--background', 'Run the agent headless and detached in its worktree (implies --worktree): no terminal, output to a log; see `origin issue runs`')
   .option('--timeout <minutes>', 'With --background: stop the agent if it is still running after this many minutes (default 120; 0 = no limit)')
   .option('--force', 'Start even when someone (or another agent) is already working on the issue')
+  .option('-m, --model <model>', 'The model the agent runs on, as its own --model takes it (default: the agent\'s own setting)')
   .option('--repo-id <id>', 'Read the issue from this Origin repo instead of the one this checkout\'s captures go to (the orchestrator passes it when the same repo is in two workspaces)')
   .option('--no-publish', 'Leave the work on this machine: by default, when the agent exits cleanly, its branch is pushed and a pull request opened (never merged)')
   .option('--no-preflight', 'With --background: skip the read-only check of the issue against the code that runs first (it asks here, or on the issue, what it can\'t settle)')
   .option('--no-resume', 'With --background: start a fresh agent session, even when the one that stopped on a question could go on with your answer')
+  // `origin review runner` passes it for an issue started on this machine from the web's Start menu.
+  .addOption(new Option('--run-id <id>', 'Report the run as this run a runner claimed').hideHelp())
+  // With --branch: one arm of a race the web queued on this machine (Race agents…).
+  .addOption(new Option('--race-arm', 'Work as one arm of a race, on --branch').hideHelp())
   .action(issueStartAction);
 
 issue.command('answer <id> <answer...>')
@@ -590,7 +653,7 @@ issue.command('run-epic <id>')
 
 issue.command('race <id>')
   .description('Hand an issue to several agents at once, to compare them: each runs headless in its own worktree on issue/<id>-<slug>-<agent>, from the same base, and shows on the issue\'s Attempts table')
-  .requiredOption('--agents <list>', '2–4 agents, comma-separated: claude, codex, gemini, cursor, copilot, antigravity')
+  .requiredOption('--agents <list>', '1–4 agents, comma-separated: claude, codex, gemini, cursor, copilot, antigravity (one: this computer\'s arm of a race whose other arms run on machine runners)')
   .option('--timeout <minutes>', 'Stop an agent still running after this many minutes (default 120; 0 = no limit)')
   .option('--force', 'Start even when someone (or another agent) is already working on the issue')
   .option('--repo-id <id>', 'Read the issue from this Origin repo instead of the one this checkout\'s captures go to (the orchestrator passes it when the same repo is in two workspaces)')
@@ -644,6 +707,13 @@ notes.command('repair')
   .option('--remote <name>', 'Remote to push to (default: origin)')
   .option('--ref <name>', 'Only repair one notes ref (origin | origin-memory)')
   .action((opts: { apply?: boolean; push?: boolean; remote?: string; ref?: string }) => notesRepairCommand(opts));
+
+notes.command('scrub')
+  .description('For a RhodeCode-governed remote: rewrite refs/notes/origin without prompts or edits (old tip kept on a local backup ref)')
+  .option('--remote <name>', 'The governed remote whose rules apply, and the --push target (default: origin)')
+  .option('--dry-run', 'Report what would be rewritten; writes nothing')
+  .option('--push', 'After the local rewrite, replace refs/notes/origin on --remote (lease-protected; run from a fresh clone)')
+  .action((opts: { remote?: string; dryRun?: boolean; push?: boolean }) => notesScrubCommand(opts));
 
 program.command('push-metadata [remote]')
   .description('Publish this repo\'s Origin attribution notes (refs/notes/origin) to a remote')
@@ -993,7 +1063,10 @@ hooks.command('repair')
   .description('Rewrite agent hook configs that no longer match this CLI (run automatically by `origin upgrade`)')
   .option('--check', 'Report drift without rewriting anything')
   .option('--quiet', 'Print nothing')
-  .action(repairHooksCommand);
+  .action(async (opts: any) => {
+    await repairHooksCommand(opts);
+    if (!opts?.check) await syncHgHook('install');
+  });
 hooks.command('claude-code <event>').description('Handle Claude Code hook event').action((event) => hooksCommand(event, 'claude-code'));
 hooks.command('cursor <event>').description('Handle Cursor hook event').action((event) => hooksCommand(event, 'cursor'));
 hooks.command('gemini <event>').description('Handle Gemini CLI hook event').action((event) => hooksCommand(event, 'gemini'));
@@ -1074,6 +1147,94 @@ hooks.command('journal-watch').description('Internal: watch the repo and journal
 });
 // The background half of the upload queue: replays session updates too large to
 // land inside a hook's 8s budget, each with a timeout sized to its payload.
+/**
+ * OR-51/OR-71: what the Mercurial hooks share — publishing a record, its
+ * queue, and the local journal a rewrite reads the old record from.
+ */
+async function hgHookPublishDeps() {
+  const hg = await import('./hg-attribution.js');
+  const { api } = await import('./api.js');
+  const { loadConfig } = await import('./config.js');
+  const queue = await import('./update-queue.js');
+  const { debugLog } = await import('./debug-log.js');
+  const { cliVersion } = await import('./cli-version.js');
+  const { fileHgRecordJournal } = await import('./hg-record-journal.js');
+  const log = (e: string, m: string, d?: unknown) => debugLog(e, m, d);
+  return {
+    env: process.env,
+    cwd: process.cwd(),
+    loggedIn: () => !!loadConfig()?.apiKey,
+    defaultPath: hg.hgDefaultPath,
+    cliVersion,
+    publish: (payload: Record<string, unknown>) => api.publishRevisionAttribution(payload),
+    isRetriable: queue.isRetriableApiError,
+    enqueue: (sessionId: string, payload: Record<string, unknown>, err: unknown) => {
+      queue.enqueueFailedUpdate('publishRevision', sessionId, payload, err, log);
+    },
+    drain: () => queue.drainQueueFromHook(log),
+    log,
+    now: () => new Date(),
+    journal: fileHgRecordJournal(),
+  };
+}
+// OR-51: run by a Mercurial repository's `[hooks] commit.origin` (hg-attribution.ts).
+// Always exits 0 and prints nothing: a hook must never break `hg commit`.
+hooks.command('hg-commit').description('Internal: capture a Mercurial changeset\'s attribution record').action(async () => {
+  try {
+    const hg = await import('./hg-attribution.js');
+    const { listAllActiveSessions, getStatePath, saveSessionState } = await import('./session-state.js');
+    const vcs = await import('./vcs-line-claims.js');
+    const patchSource = await import('./vcs-commit-patch-source.js');
+    const shared = await hgHookPublishDeps();
+    const log = shared.log;
+    // One patch read per changeset, shared by the line claims and diff_stats (OR-108).
+    const sources = new Map<string, ReturnType<typeof patchSource.hgCommitPatchSource>>();
+    const sourceFor = (root: string) => {
+      if (!sources.has(root)) sources.set(root, patchSource.withMemoizedPatch(patchSource.hgCommitPatchSource(root)));
+      return sources.get(root)!;
+    };
+    const { diffStatsFromPatch } = await import('./revision-diff-stats.js');
+    const outcome = await hg.runHgCommitHook({
+      ...shared,
+      diffStats: (node, root) => diffStatsFromPatch(sourceFor(root).patch(node, [], [], undefined)),
+      liveSessions: () => listAllActiveSessions() as any,
+      // OR-70: the running turn made this changeset; its edits give the lines.
+      lineClaims: (session, node, root) => {
+        const state = session as any;
+        if (vcs.attestVcsCommitTurn(state, 'hg', node)) {
+          // Saved only over this session's own state file — never a new file,
+          // never another session's (the hook found the state by scanning).
+          try {
+            const file = getStatePath(state.repoPath, state.sessionTag);
+            const onDisk = JSON.parse(readFileSync(file, 'utf-8'));
+            if (onDisk?.sessionId === state.sessionId) saveSessionState(state, state.repoPath, state.sessionTag);
+          } catch { /* not saved: this record still gets its lines */ }
+        }
+        return vcs.vcsLineClaims(state, {
+          vcs: 'hg', id: node, root, source: sourceFor(root),
+          mapPath: vcs.rootRelativePathMapper(state.repoPath || root, root),
+        });
+      },
+    });
+    log('hg-commit', outcome);
+  } catch { /* never fail the commit */ }
+  process.exitCode = 0;
+});
+// OR-71: run by `[hooks] txnclose.origin` after EVERY Mercurial transaction,
+// and by `[hooks] post-graft.origin` after `hg graft` (R1). The early exit
+// loads nothing but hg-rewrite-txn.js (E1: ~33 ms); only amend/rebase/cleanup
+// and post-graft go on to carry records across the rewrite.
+hooks.command('hg-rewrite').description('Internal: carry Mercurial attribution records across amend, rebase, histedit and graft').action(async () => {
+  try {
+    const { hgRewriteTrigger } = await import('./hg-rewrite-txn.js');
+    if (hgRewriteTrigger(process.env)) {
+      const rewrite = await import('./hg-rewrite.js');
+      const shared = await hgHookPublishDeps();
+      shared.log('hg-rewrite', await rewrite.runHgRewriteHook(shared));
+    }
+  } catch { /* never fail the transaction's command */ }
+  process.exitCode = 0;
+});
 hooks.command('drain-queue').description('Internal: replay queued capture uploads in the background').action(async () => {
   const { drainUpdateQueue } = await import('./update-queue.js');
   const { debugLog } = await import('./debug-log.js');
@@ -1180,16 +1341,20 @@ review.command('run <runIds...>')
 // "when a PR opens" / "on every push") have nobody at a keyboard, so a runner
 // on a machine with the checkout claims and runs them (commands/review-runner.ts).
 review.command('runner [action]')
-  .description('Run reviewer runs queued for this machine\'s repos: polls Origin, checks each PR head out in a worktree, runs the reviewer agent read-only, posts findings. install | uninstall | status it as a background service (launchd on macOS, systemd on Linux) that starts at login and survives upgrades. setup --clone <url...> makes a fresh box a runner: clones the repos, then installs the service (Settings → Runners → Add a host gives the whole command)')
+  .description('Run reviewer runs queued for this machine\'s repos: polls Origin, checks each PR head out in a worktree, runs the reviewer agent read-only, posts findings. install | uninstall | status it as a background service (launchd on macOS, systemd on Linux) that starts at login and survives upgrades. setup --clone <url...> makes a fresh box a runner: clones the repos, then installs the service (Settings → Runners → Add a host gives the whole command). use-runner-key [--revoke-old] swaps a box\'s personal API key for a runner key that works only for the runner')
   .option('--once', 'Drain one run and exit')
   .option('--interval <seconds>', 'Poll interval (default 15)')
   .option('--parallel <n>', 'Runs at once, each in its own worktree (default 1, at most 8); Settings → Runners overrides it')
   .option('--no-local-ci', 'Never take local checks (the repo\'s test command) — leave them to another runner, e.g. Jenkins')
   .option('--local-ci-only', 'Take only local checks — no reviewer runs or orchestrator issues (for a CI box)')
+  .option('--ci-shell', 'Also run .origin/ci.yml jobs that have no image, straight on this machine (jobs with an image always run in Docker)')
+  .option('--ci-cpus <n>', 'CPUs each .origin/ci.yml job container may use, e.g. 2')
+  .option('--ci-memory <size>', 'Memory each .origin/ci.yml job container may use, e.g. 4g')
   .option('--repo <path...>', 'Checkouts to watch (default: this repo and the ones Origin knows on this machine); put it after the action')
   .option('--scope <scope>', 'Whom a new runner serves: mine (your own runs and PRs) or workspace (every run in the workspaces you administer). Settings → Runners changes it later')
   .option('--clone <url...>', 'With setup: git URLs to clone on this box (each into --dir/<owner>/<name>; an existing checkout is fetched instead)')
   .option('--dir <path>', 'With setup: where the clones go (default ~/origin-runner)')
+  .option('--revoke-old', 'With use-runner-key: also delete the personal key this box signed in with')
   .action(reviewRunnerAction);
 
 // The Orchestrator's scopes: a goal split into issues it then works through
@@ -1291,6 +1456,7 @@ agents.command('check')
 agents.command('login <agent>')
   .description('Sign an agent in with its own login (claude, codex, cursor, gemini, copilot, antigravity, devin), then report the result')
   .option('--switch', 'Sign out first, to switch to another account')
+  .option('--background', 'No terminal: the sign-in page opens in the browser and a desktop notification says how it ended (not gemini or antigravity)')
   .action(agentsLoginAction);
 
 program.command('agent:create')
@@ -1471,6 +1637,22 @@ context.command('brief')
   .option('--clear', 'Remove the cached brief for this repo')
   .addOption(new Option('--generate', 'internal: background generation worker').hideHelp())
   .action(briefCommand);
+const mapCmd = program.command('map')
+  .description('Code map — files, symbols, imports and calls, joined to the sessions behind them')
+  .action(mapOverviewCommand);
+mapCmd.command('find <query>')
+  .description('Find symbols by name (file:line  kind  name)')
+  .action(mapFindCommand);
+mapCmd.command('show <target>')
+  .description('Imports, calls and history for <file> or <file>:<symbol>')
+  .action(mapShowCommand);
+mapCmd.command('build')
+  .description('Build or refresh the code map for this repo')
+  .addOption(new Option('--background', 'internal: detached build spawned by hooks').hideHelp())
+  .action(mapBuildCommand);
+mapCmd.command('upload')
+  .description('Upload the default branch code map to the dashboard')
+  .action(mapUploadCommand);
 context.command('clear')
   .description('Clear handoff and memory for this repo')
   .option('--handoff-only', 'Clear only handoff')
@@ -1504,7 +1686,7 @@ const COMMAND_GROUPS: Array<{ label: string; commands: string[] }> = [
   },
   {
     label: 'ATTRIBUTION',
-    commands: ['blame', 'why', 'ask', 'prompts', 'diff', 'stats', 'search', 'search-history', 'commit', 'xray', 'compare'],
+    commands: ['blame', 'why', 'ask', 'prompts', 'diff', 'stats', 'search', 'search-history', 'commit', 'xray', 'compare', 'map'],
   },
   {
     label: 'SESSIONS',
@@ -1657,6 +1839,11 @@ program.hook('postAction', async (thisCommand, actionCommand) => {
       // has to predict which invocations are machine-read, and it has now been
       // wrong twice. This can't be.
       console.error(chalk.yellow(`\n  Update available: ${result.current} → ${result.latest}`));
+      // Below the line-attribution minimum the update is not cosmetic (OR-57).
+      const { isBelowMinimum, lineAttributionConsequence } = await import('./version-check.js');
+      if (isBelowMinimum(result.current, result.minVersion)) {
+        console.error(chalk.yellow(`  ${lineAttributionConsequence()}`));
+      }
       console.error(chalk.gray(`  Run: origin upgrade\n`));
     }
   } catch { /* never fail */ }
@@ -1671,7 +1858,7 @@ export function isMachineReadableInvocation(actionCommand?: { name(): string; pa
   if (actionCommand?.name() === 'export' && (actionCommand.args?.length ?? 0) > 0) return true;
   // `origin git-credential` speaks git's credential protocol: git reads stdout
   // as the answer, so a banner there would be taken for part of it.
-  if (actionCommand?.name() === 'git-credential') return true;
+  if (actionCommand?.name() === 'git-credential' || actionCommand?.name() === 'runner-git-credential') return true;
   // Walk to the root command name (`origin hooks antigravity pre-tool-use`
   // dispatches the leaf `pre-tool-use`, whose ancestor is `hooks`).
   let cmd: any = actionCommand;

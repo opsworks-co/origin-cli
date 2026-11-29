@@ -36,7 +36,7 @@ import { getSnapshot } from './write-journal-store.js';
 import { localTurnForServerRow } from './turn-index.js';
 import { contentionCoversTurn } from './checkout-contention.js';
 import { InheritedTooLarge } from './inherited-window-baseline.js';
-import { renderFileDiff, type FileDiffInput } from './write-journal-diff.js';
+import { renderFileDiff, withGitLineEndings, type FileDiffInput } from './write-journal-diff.js';
 import { fitDiffToBudget } from './diff-budget.js';
 import { MAX_PROMPT_DIFF_LEN } from './git-capture.js';
 import type { TurnObservation } from './resolve-turn.js';
@@ -364,6 +364,10 @@ export function captureTurnFromLedger(deps: LedgerCaptureDeps): LedgerCapture | 
       // not exist at the baseline. `before` stays null and the diff renders as
       // a creation.
     }
+
+    // A before-state that came from git is in git's line endings; the journal
+    // copy is the working file's. Two journal copies are compared as written.
+    if (beforeSource === 'baseline') after = withGitLineEndings(before, after);
 
     if (before !== null && after !== null && before === after) netZero.push(c.file);
     resolved.push({ file: c.file, before, after, beforeSource });
