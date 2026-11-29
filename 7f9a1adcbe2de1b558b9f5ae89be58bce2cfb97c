@@ -141,21 +141,6 @@
       "promptTextWithheld": true
     },
     {
-      "sessionId": "cdf2276f-e2a4-4bea-a35c-609f6a6a3f8b",
-      "agentSlug": "claude-code",
-      "model": "claude",
-      "startedAt": "2026-11-26T00:49:58.524Z",
-      "endedAt": "2026-11-27T02:03:37.685Z",
-      "branch": "worktree-agents-catalog-views",
-      "summary": "## Status\n\n**Feature: done, merged, deployed, verified live.**\n\n| Item | Status |\n|---|---|\n| **Views built** | Squares (default) · Cards · List switcher, remembered per browser |\n| **Sign-in fix** | Non-API-key \"Sign in\" surfaced in all 3 views (cold start: Check → agent's own login) |\n| **PR [#3418](https://github.com/opsworks-co/origin/pull/3418)** | ✅ Merged to `main` at 01:38 (merge commit `3ee9ea92b`) |\n| **Deploy** | ✅ Live on getorigin.io — prod runs `main` HEAD `51effdd27` (includes you...",
-      "filesChanged": [],
-      "promptCount": 13,
-      "linesAdded": 370,
-      "linesRemoved": 57,
-      "openTodos": [],
-      "promptTextWithheld": true
-    },
-    {
       "sessionId": "9ab54076-68eb-47e7-85a7-015d13c8e96a",
       "agentSlug": "claude-code",
       "model": "claude",
@@ -167,6 +152,21 @@
       "promptCount": 14,
       "linesAdded": 179,
       "linesRemoved": 5,
+      "openTodos": [],
+      "promptTextWithheld": true
+    },
+    {
+      "sessionId": "cdf2276f-e2a4-4bea-a35c-609f6a6a3f8b",
+      "agentSlug": "claude-code",
+      "model": "claude",
+      "startedAt": "2026-11-26T00:49:58.524Z",
+      "endedAt": "2026-11-27T02:03:37.685Z",
+      "branch": "worktree-agents-catalog-views",
+      "summary": "## Status\n\n**Feature: done, merged, deployed, verified live.**\n\n| Item | Status |\n|---|---|\n| **Views built** | Squares (default) · Cards · List switcher, remembered per browser |\n| **Sign-in fix** | Non-API-key \"Sign in\" surfaced in all 3 views (cold start: Check → agent's own login) |\n| **PR [#3418](https://github.com/opsworks-co/origin/pull/3418)** | ✅ Merged to `main` at 01:38 (merge commit `3ee9ea92b`) |\n| **Deploy** | ✅ Live on getorigin.io — prod runs `main` HEAD `51effdd27` (includes you...",
+      "filesChanged": [],
+      "promptCount": 13,
+      "linesAdded": 370,
+      "linesRemoved": 57,
       "openTodos": [],
       "promptTextWithheld": true
     }
