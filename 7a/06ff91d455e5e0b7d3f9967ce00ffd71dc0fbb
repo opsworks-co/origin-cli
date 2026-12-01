@@ -1,0 +1,66 @@
+{
+  "origin": {
+    "version": 1,
+    "sessionId": "c55542c9-d11c-404c-8898-bdd047d120b6",
+    "model": "claude-opus-5-5",
+    "agent": "claude-code",
+    "promptCount": 1,
+    "promptSummary": "Work on issue OR-80 (feature): H3 — Release the CLI with Mercurial support to the public mirror\n\nDetails:\nEstimate: 1h (Claude Code) · Repo: origin (`packages/cli`, `.github/workflows/cli-mirror.yml`,...",
+    "fullPrompt": "Work on issue OR-80 (feature): H3 — Release the CLI with Mercurial support to the public mirror\n\nDetails:\nEstimate: 1h (Claude Code) · Repo: origin (`packages/cli`, `.github/workflows/cli-mirror.yml`, `release-cli.yml`) · Depends on: nothing\n\nWhy: OR-51 (Mercurial capture) merged to origin `main` on 19 Nov, but the public CLI repo `opsworks-co/origin-cli` was last updated 16 Nov and has no `hg-attribution.ts`. Customers installing the CLI today get no Mercurial support.\n\nDo:\n\n- Run the CLI release and mirror workflows for current `main`.\n- Check the workflows did not fail silently since 16 Nov; fix if they did.\n\nDone when:\n\n- `src/hg-attribution.ts` exists on `opsworks-co/origin-cli` main.\n- A fresh `npm i -g` install reports the new version with `origin --version`.\n- The version is noted in a comment here.\n\nPrompt for Claude: \"Read this ticket. Check why the public CLI mirror is behind origin main (look at the cli-mirror and release-cli workflows and their recent runs with gh), fix wh...",
+    "previousSessionId": "c5c1b776-d365-43e9-a5c1-b0d5cc1c9279",
+    "prompts": [
+      {
+        "index": 0,
+        "text": "Work on issue OR-80 (feature): H3 — Release the CLI with Mercurial support to the public mirror\n\nDetails:\nEstimate: 1h (Claude Code) · Repo: origin (`packages/cli`, `.github/workflows/cli-mirror.yml`, `release-cli.yml`) · Depends on: nothing\n\nWhy: OR-51 (Mercurial capture) merged to origin `main` on 19 Nov, but the public CLI repo `opsworks-co/origin-cli` was last updated 16 Nov and has no `hg-attribution.ts`. Customers installing the CLI today get no Mercurial support.\n\nDo:\n\n- Run the CLI release and mirror workflows for current `main`.\n- Check the workflows did not fail silently since 16 Nov; fix if they did.\n\nDone when:\n\n- `src/hg-attribution.ts` exists on `opsworks-co/origin-cli` main.\n- A fresh `npm i -g` install reports the new version with `origin --version`.\n- The version is noted in a comment here.\n\nPrompt for Claude: \"Read this ticket. Check why the public CLI mirror is behind origin main (look at the cli-mirror and release-cli workflows and their recent runs with gh), fix wh",
+        "agent": "claude-code",
+        "model": "claude-opus-5-5"
+      }
+    ],
+    "tokensUsed": 7466,
+    "costUsd": 0.8763,
+    "durationMs": 2794193,
+    "linesAdded": 22519,
+    "linesRemoved": 486,
+    "originUrl": "https://getorigin.io/sessions/c55542c9-d11c-404c-8898-bdd047d120b6",
+    "timestamp": "2026-11-29T07:36:09.285Z"
+  },
+  "attribution_record": {
+    "schema_version": "1.0",
+    "revision": {
+      "vcs": "git",
+      "id": "7a06ff91d455e5e0b7d3f9967ce00ffd71dc0fbb",
+      "diff_stats": {
+        "lines_added": 22519,
+        "lines_removed": 486
+      }
+    },
+    "attribution_level": "commit",
+    "recorded_at": "2026-11-29T07:36:09.285Z",
+    "producer": {
+      "name": "origin-cli",
+      "version": "0.20261129.453"
+    },
+    "contributions": [
+      {
+        "evidence": "session_capture",
+        "agent": {
+          "id": "claude-code"
+        },
+        "session": {
+          "id": "c55542c9-d11c-404c-8898-bdd047d120b6",
+          "reference_uri": "https://getorigin.io/sessions/c55542c9-d11c-404c-8898-bdd047d120b6",
+          "started_at": "2026-11-29T06:49:34.955Z",
+          "duration_ms": 2794330,
+          "prompt_count": 1,
+          "usage": {
+            "cost": {
+              "amount": "0.8763",
+              "currency": "USD",
+              "basis": "estimated"
+            }
+          }
+        }
+      }
+    ]
+  }
+}
