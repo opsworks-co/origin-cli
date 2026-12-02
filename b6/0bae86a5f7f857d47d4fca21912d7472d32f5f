@@ -1,0 +1,109 @@
+{
+  "origin": {
+    "version": 1,
+    "sessionId": "00a8e150-6d18-4482-b137-a1b097109f2e",
+    "model": "claude-opus-4-8",
+    "agent": "claude-code",
+    "promptCount": 3,
+    "promptHash": "sha256:904ba41597f70cb2ee28fc689959dc14d7641169b76f4117a946a58fc52f465f",
+    "promptTextWithheld": true,
+    "previousSessionId": "9ab54076-68eb-47e7-85a7-015d13c8e96a",
+    "filesRead": [
+      "src/commands/enable.ts",
+      "src/__tests__/enable-idempotency.test.ts",
+      "src/commands/disable.ts",
+      "/Users/artemdolobanko/.claude/projects/-Users-artemdolobanko-origin/memory/MEMORY.md",
+      "src/mcp/install.ts",
+      "/private/tmp/claude-501/-Users-artemdolobanko-origin/56b969f1-9f96-4775-a840-04b6de482c59/tasks/bngiuksyo.output"
+    ],
+    "prompts": [
+      {
+        "index": 0,
+        "agent": "claude-code",
+        "model": "claude-opus-4-8",
+        "files": [
+          "package.json",
+          "pnpm-lock.yaml",
+          "src/__tests__/codex-config.test.ts",
+          "src/build-info.ts",
+          "src/codex-config.ts",
+          "src/commands/disable.ts",
+          "src/commands/enable.ts"
+        ]
+      },
+      {
+        "index": 1,
+        "promptHash": "sha256:1998208f9dab2b6db0dc0af22379dd9618e28f98775ab388a6c94468b7aa7b0a",
+        "agent": "claude-code",
+        "model": "claude-opus-4-8",
+        "files": [
+          "src/build-info.ts"
+        ],
+        "treeSha": "019a591fce89b9bf9d1333f13231781e3f17d7f5",
+        "commitSha": "90793845e83339404834f4ba231c1754d932d72c"
+      },
+      {
+        "index": 2,
+        "promptHash": "sha256:904ba41597f70cb2ee28fc689959dc14d7641169b76f4117a946a58fc52f465f",
+        "agent": "claude-code",
+        "model": "claude-opus-4-8",
+        "files": [
+          "bin/origin",
+          "package-lock.json",
+          "package.json",
+          "src/commands/disable.ts",
+          "src/commands/enable.ts",
+          "src/mcp/install.ts",
+          "src/__tests__/codex-config.test.ts",
+          "src/codex-config.ts"
+        ]
+      }
+    ],
+    "tokensUsed": 151471,
+    "costUsd": 23.2527,
+    "durationMs": 24831489,
+    "linesAdded": 571,
+    "linesRemoved": 63,
+    "originUrl": "https://getorigin.io/sessions/00a8e150-6d18-4482-b137-a1b097109f2e",
+    "timestamp": "2026-12-02T04:54:07.727Z"
+  },
+  "attribution_record": {
+    "schema_version": "1.0",
+    "revision": {
+      "vcs": "git",
+      "id": "b60bae86a5f7f857d47d4fca21912d7472d32f5f",
+      "diff_stats": {
+        "lines_added": 571,
+        "lines_removed": 63
+      }
+    },
+    "attribution_level": "commit",
+    "recorded_at": "2026-12-02T04:54:07.727Z",
+    "producer": {
+      "name": "origin-cli",
+      "version": "0.20261202.343"
+    },
+    "contributions": [
+      {
+        "evidence": "session_capture",
+        "agent": {
+          "id": "claude-code"
+        },
+        "session": {
+          "id": "00a8e150-6d18-4482-b137-a1b097109f2e",
+          "reference_uri": "https://getorigin.io/sessions/00a8e150-6d18-4482-b137-a1b097109f2e",
+          "started_at": "2026-12-01T22:00:16.213Z",
+          "duration_ms": 24831514,
+          "prompt_count": 3,
+          "usage": {
+            "cost": {
+              "amount": "23.2527",
+              "currency": "USD",
+              "basis": "estimated"
+            }
+          }
+        }
+      }
+    ]
+  }
+}
