@@ -1,0 +1,171 @@
+{
+  "origin": {
+    "version": 1,
+    "sessionId": "00a8e150-6d18-4482-b137-a1b097109f2e",
+    "model": "claude-opus-4-8",
+    "agent": "claude-code",
+    "promptCount": 2,
+    "promptHash": "sha256:1998208f9dab2b6db0dc0af22379dd9618e28f98775ab388a6c94468b7aa7b0a",
+    "promptTextWithheld": true,
+    "previousSessionId": "9ab54076-68eb-47e7-85a7-015d13c8e96a",
+    "filesRead": [
+      "src/commands/enable.ts",
+      "src/__tests__/enable-idempotency.test.ts",
+      "src/commands/disable.ts",
+      "/Users/artemdolobanko/.claude/projects/-Users-artemdolobanko-origin/memory/MEMORY.md"
+    ],
+    "prompts": [
+      {
+        "index": 0,
+        "agent": "claude-code",
+        "model": "claude-opus-4-8",
+        "files": [
+          "package.json",
+          "pnpm-lock.yaml",
+          "src/__tests__/codex-config.test.ts",
+          "src/build-info.ts",
+          "src/codex-config.ts",
+          "src/commands/disable.ts",
+          "src/commands/enable.ts"
+        ]
+      },
+      {
+        "index": 1,
+        "promptHash": "sha256:1998208f9dab2b6db0dc0af22379dd9618e28f98775ab388a6c94468b7aa7b0a",
+        "agent": "claude-code",
+        "model": "claude-opus-4-8"
+      }
+    ],
+    "tokensUsed": 74679,
+    "costUsd": 10.0921,
+    "durationMs": 22634985,
+    "linesAdded": 520,
+    "linesRemoved": 56,
+    "originUrl": "https://getorigin.io/sessions/00a8e150-6d18-4482-b137-a1b097109f2e",
+    "timestamp": "2026-12-02T04:17:31.252Z"
+  },
+  "attribution_record": {
+    "schema_version": "1.0",
+    "revision": {
+      "vcs": "git",
+      "id": "90793845e83339404834f4ba231c1754d932d72c",
+      "diff_stats": {
+        "lines_added": 520,
+        "lines_removed": 56
+      }
+    },
+    "attribution_level": "line",
+    "recorded_at": "2026-12-02T04:17:31.252Z",
+    "producer": {
+      "name": "origin-cli",
+      "version": "0.20261201.2226"
+    },
+    "contributions": [
+      {
+        "evidence": "session_capture",
+        "agent": {
+          "id": "claude-code"
+        },
+        "session": {
+          "id": "00a8e150-6d18-4482-b137-a1b097109f2e",
+          "reference_uri": "https://getorigin.io/sessions/00a8e150-6d18-4482-b137-a1b097109f2e",
+          "started_at": "2026-12-01T22:00:16.213Z",
+          "duration_ms": 22635039,
+          "iterations": [
+            {
+              "index": 1,
+              "prompt_hash": "sha256:1998208f9dab2b6db0dc0af22379dd9618e28f98775ab388a6c94468b7aa7b0a",
+              "reference_uri": "https://getorigin.io/sessions/00a8e150-6d18-4482-b137-a1b097109f2e?prompt=1"
+            }
+          ],
+          "prompt_count": 2,
+          "usage": {
+            "cost": {
+              "amount": "10.0921",
+              "currency": "USD",
+              "basis": "estimated"
+            }
+          }
+        },
+        "files": [
+          {
+            "path": "src/__tests__/codex-config.test.ts",
+            "ranges": [
+              {
+                "start_line": 1,
+                "end_line": 19
+              },
+              {
+                "start_line": 21,
+                "end_line": 260
+              }
+            ]
+          },
+          {
+            "path": "src/codex-config.ts",
+            "ranges": [
+              {
+                "start_line": 1,
+                "end_line": 25
+              },
+              {
+                "start_line": 27,
+                "end_line": 175
+              }
+            ]
+          },
+          {
+            "path": "src/commands/disable.ts",
+            "ranges": [
+              {
+                "start_line": 6,
+                "end_line": 7
+              },
+              {
+                "start_line": 33,
+                "end_line": 60
+              },
+              {
+                "start_line": 177,
+                "end_line": 180
+              }
+            ]
+          },
+          {
+            "path": "src/commands/enable.ts",
+            "ranges": [
+              {
+                "start_line": 10,
+                "end_line": 11
+              },
+              {
+                "start_line": 365,
+                "end_line": 365
+              },
+              {
+                "start_line": 393,
+                "end_line": 393
+              },
+              {
+                "start_line": 398,
+                "end_line": 405
+              },
+              {
+                "start_line": 408,
+                "end_line": 413
+              },
+              {
+                "start_line": 415,
+                "end_line": 430
+              },
+              {
+                "start_line": 438,
+                "end_line": 438
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
