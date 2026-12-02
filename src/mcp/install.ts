@@ -199,7 +199,17 @@ function installJsonMcpServers(
 // wiring, so this does a surgical block replace rather than a parse/serialize
 // round-trip — re-emitting the whole file would reformat and drop the user's
 // comments.
-const CODEX_BLOCK_RE = /\n*#? *Origin MCP server[\s\S]*?(?=\n\[|$)|\n*\[mcp_servers\.origin\][\s\S]*?(?=\n\[|$)/g;
+// Stop each block at the next table header, a blank line, OR a comment line, so
+// the lazy match can't run past the Origin MCP block into whatever follows it —
+// e.g. Origin's own `# origin-trusted-hooks-begin` block, or a comment the user
+// wrote after the mcp block. (Previously it only stopped at the next `[`, which
+// swallowed those intervening comment lines and broke `origin enable`'s
+// idempotency.)
+const CODEX_BLOCK_END = '(?=\\n\\[|\\n[ \\t]*\\n|\\n[ \\t]*#|$)';
+const CODEX_BLOCK_RE = new RegExp(
+  `\\n*#? *Origin MCP server[\\s\\S]*?${CODEX_BLOCK_END}|\\n*\\[mcp_servers\\.origin\\][\\s\\S]*?${CODEX_BLOCK_END}`,
+  'g',
+);
 
 export function renderCodexBlock(command: string, args: string[]): string {
   const argList = args.map((a) => JSON.stringify(a)).join(', ');
@@ -219,7 +229,7 @@ function installCodex(file: string): McpInstallResult {
   const existed = fs.existsSync(file);
   const current = existed ? fs.readFileSync(file, 'utf-8') : '';
 
-  const stripped = current.replace(CODEX_BLOCK_RE, '\n');
+  const stripped = current.replace(CODEX_BLOCK_RE, '\n').replace(/\n{3,}/g, '\n\n');
   const next = `${stripped.replace(/\n+$/, '')}\n${block}`;
   if (existed && current.trim() === next.trim()) {
     return { agent: 'codex', file, status: 'unchanged' };

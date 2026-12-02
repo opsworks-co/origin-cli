@@ -11,6 +11,8 @@ import { restorePreviousHooksPath } from '../global-hooks-path.js';
 // a literal `startsWith('origin hooks')` missed it and disable removed nothing.
 import { isOriginHookCommand } from './enable.js';
 import { removeOriginStatusLine } from './statusline.js';
+import { parse as parseToml } from 'smol-toml';
+import { removeCodexConfigTrust } from '../codex-config.js';
 
 function removeOriginHooksFromFile(
   filePath: string,
@@ -31,6 +33,34 @@ function removeOriginHooksFromFile(
       return 1;
     }
     return 0;
+  } catch {
+    return 0;
+  }
+}
+
+function removeCodexTrustFromConfig(): number {
+  const configTomlPath = path.join(os.homedir(), '.codex', 'config.toml');
+  if (!fs.existsSync(configTomlPath)) return 0;
+
+  try {
+    const toml = fs.readFileSync(configTomlPath, 'utf-8');
+    const next = removeCodexConfigTrust(toml);
+    if (next === toml) return 0;
+
+    const backupPath = configTomlPath + '.bak';
+    if (!fs.existsSync(backupPath)) {
+      try { fs.copyFileSync(configTomlPath, backupPath); } catch { /* best-effort */ }
+    }
+    fs.writeFileSync(configTomlPath, next);
+    try {
+      parseToml(next);
+    } catch {
+      // Restore and leave Codex bootable.
+      fs.writeFileSync(configTomlPath, toml);
+      return 0;
+    }
+    console.log(chalk.green('  ✓ Removed Origin trusted-hooks block from ~/.codex/config.toml'));
+    return 1;
   } catch {
     return 0;
   }
@@ -185,6 +215,12 @@ export async function disableCommand(opts?: { global?: boolean }): Promise<void>
     codexLabel,
     filterClaudeOrGeminiHooks
   );
+
+  // Codex also stores Origin's trusted-hook pre-approvals (and, on Windows, the
+  // inline hook copy) in the always-global ~/.codex/config.toml. Remove only
+  // Origin's managed block — markers + the Codex hooks.state tables + the inline
+  // block — leaving the rest valid TOML.
+  removedCount += removeCodexTrustFromConfig();
 
   // Devin — .devin/hooks.v1.json (Claude-Code hook format). Also sweep the
   // legacy Windsurf .windsurf/hooks.json in case an older install left one.
