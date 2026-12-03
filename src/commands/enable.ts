@@ -21,6 +21,8 @@ import { recordEnabledRepo } from '../enabled-repos.js';
 import { ensureStatusLine } from './statusline.js';
 import { hookToolIds, recognizedHookToolIds } from '../agents/registry.js';
 import { CHAINED_HOOKS_PATH_SETTING, PREVIOUS_HOOKS_PATH_FILE, rememberPreviousHooksPath } from '../global-hooks-path.js';
+import { parse as parseToml } from 'smol-toml';
+import { ensureHooksFeatureFlag, stripOriginTrustTables } from '../codex-config.js';
 
 // ─── PATH Resolution ─────────────────────────────────────────────────────
 // Hooks run in a minimal shell environment where `origin` may not be in PATH.
@@ -1238,25 +1240,19 @@ export function installCodexHooks(gitRoot: string): void {
     const hasLegacy = /^[ \t]*codex_hooks\s*=\s*true/im.test(toml);
     const hasCanonical = /^[ \t]*hooks\s*=\s*true/im.test(toml);
 
-    let next = toml;
-    if (hasLegacy) {
-      // Rewrite `codex_hooks = true` → `hooks = true` (preserves
-      // surrounding whitespace and any inline comment).
-      next = next.replace(/^([ \t]*)codex_hooks(\s*=\s*true)/gim, '$1hooks$2');
-    }
-    if (!hasCanonical && !hasLegacy) {
-      if (/^\[features\]\s*$/im.test(next)) {
-        next = next.replace(/(^\[features\]\s*\n)/im, '$1hooks = true\n');
-      } else {
-        next = next.trimEnd() + (next ? '\n\n' : '') + '[features]\nhooks = true\n';
-      }
-    }
+    // Enable the canonical feature flag (dropping a redundant legacy
+    // `codex_hooks = true` rather than renaming it into a duplicate).
+    let next = ensureHooksFeatureFlag(toml);
 
     const trust = applyCodexHookTrust(next, hooks, hooksPath, configTomlPath);
     next = trust.next;
 
     if (next !== toml) {
-      fs.writeFileSync(configTomlPath, next);
+      if (!writeConfigTomlVerified(configTomlPath, toml, next)) {
+        console.log(chalk.red('    ✗ Refused to write ~/.codex/config.toml — generated TOML did not parse. Left your Codex config unchanged.'));
+        console.log(chalk.yellow('    ⚠ Run: codex -c features.hooks=true'));
+        return;
+      }
       if (hasLegacy) {
         console.log(chalk.green('  ✓ Migrated Codex hooks flag from codex_hooks → hooks in ~/.codex/config.toml'));
       } else if (!hasCanonical) {
@@ -1280,13 +1276,42 @@ export function installCodexHooks(gitRoot: string): void {
 }
 
 /**
+ * Write `next` to config.toml, but only if it is valid TOML. Backs up the
+ * current file to config.toml.bak first (preserving any earlier backup), then
+ * writes, then parses the result. If the result does not parse, the exact
+ * pre-write contents are restored and `false` is returned — so a generated-TOML
+ * bug can never leave Codex unbootable ("Error loading config.toml"). Returns
+ * `true` on a verified write. `prev` is the exact content read before editing
+ * (empty string if the file did not exist).
+ */
+function writeConfigTomlVerified(configTomlPath: string, prev: string, next: string): boolean {
+  const backupPath = configTomlPath + '.bak';
+  if (prev && fs.existsSync(configTomlPath) && !fs.existsSync(backupPath)) {
+    try { fs.copyFileSync(configTomlPath, backupPath); } catch { /* best-effort */ }
+  }
+  fs.writeFileSync(configTomlPath, next);
+  try {
+    parseToml(next);
+    return true;
+  } catch {
+    // Restore the exact prior state rather than leave a broken config.
+    if (prev) {
+      fs.writeFileSync(configTomlPath, prev);
+    } else {
+      fs.rmSync(configTomlPath, { force: true });
+    }
+    return false;
+  }
+}
+
+/**
  * Origin's Codex trust state, applied to a config.toml text. Split out of
  * installCodexHooks so a drift repair can refresh the trusted hashes without
  * the rest of `enable`: the handler's command and timeout are part of the
  * hashed identity, so rewriting hooks.json alone leaves every changed hook
  * "Modified" instead of "Trusted".
  */
-function applyCodexHookTrust(
+export function applyCodexHookTrust(
   toml: string,
   hooks: Record<string, any[]>,
   hooksPath: string,
@@ -1410,22 +1435,24 @@ function applyCodexHookTrust(
       );
     }
   }
-  // Strip any prior origin-managed blocks so re-running origin enable updates
-  // the hashes/commands in place instead of duplicating them (a TOML
-  // duplicate-key parse failure would brick `codex`).
-  next = next.replace(/\n# origin-trusted-hooks-begin[\s\S]*?# origin-trusted-hooks-end\n?/g, '');
+  // Strip any prior origin-managed trust tables so re-running origin enable
+  // updates the hashes/commands in place instead of duplicating them (a TOML
+  // duplicate-key parse failure would brick `codex`). We remove the markers
+  // and the managed `[hooks.state."<source>:…"]` tables BY KEY, wherever they
+  // sit — not as a begin→end span. A span strip deletes any Codex table a
+  // re-serialize parked between the markers; and only removing an exact
+  // in-block entry leaves a colliding out-of-block table able to brick the
+  // parse. Matching the whole source-path prefix also subsumes the old
+  // "orphan table" strip (keys the pre-marker CLI left un-delimited). The path
+  // separators land SINGLE- or DOUBLE-escaped in the TOML key, so match both.
+  const trustKeyPrefixRes = trustKeySources.map(
+    (src) => new RegExp(`^${backslashTolerantPathRe(src)}:`),
+  );
+  next = stripOriginTrustTables(next, (k) => trustKeyPrefixRes.some((re) => re.test(k)));
+  // The inline `[[hooks.*]]` block carries no stable per-table key, so it stays
+  // marker-delimited and is still removed as a span (Windows single-source
+  // only; never written on macOS/Linux).
   next = next.replace(/\n# origin-codex-inline-hooks-begin[\s\S]*?# origin-codex-inline-hooks-end\n?/g, '');
-  // Older CLI versions wrote the [hooks.state."..."] blocks without the
-  // begin/end markers — those won't be caught above. Strip any block whose
-  // TOML key references a source path we're about to re-trust. Fail-closed:
-  // if we're writing trusted_hash entries, we own this slice of the file.
-  for (const keySource of trustKeySources) {
-    const orphanHookStateRe = new RegExp(
-      `\\n\\[hooks\\.state\\."${backslashTolerantPathRe(keySource)}:[^"\\n]*"\\]\\s*\\n\\s*trusted_hash\\s*=\\s*"[^"\\n]*"\\s*`,
-      'g',
-    );
-    next = next.replace(orphanHookStateRe, '\n');
-  }
   if (inlineHookLines.length > 0) {
     // The inline hooks MUST precede the [hooks.state.*] trust tables: once a
     // `[hooks.state."x"]` header opens, subsequent `[[hooks.<Event>]]` arrays
@@ -1449,6 +1476,10 @@ function applyCodexHookTrust(
       + '\n# origin-trusted-hooks-end\n';
   }
 
+  // Collapse any blank-line runs our removals/re-appends left behind so a
+  // re-run is byte-identical (no slow accumulation of blank lines).
+  next = next.replace(/\n{3,}/g, '\n\n');
+
   return { next, trusted: trustedHashLines.length > 0, inline: inlineHookLines.length > 0 };
 }
 
@@ -1465,7 +1496,7 @@ export function refreshCodexHookTrust(basePath: string): void {
   if (!fs.existsSync(configTomlPath)) return;
   const toml = fs.readFileSync(configTomlPath, 'utf-8');
   const { next } = applyCodexHookTrust(toml, codexHookEvents(), path.join(basePath, '.codex', 'hooks.json'), configTomlPath);
-  if (next !== toml) fs.writeFileSync(configTomlPath, next);
+  if (next !== toml) writeConfigTomlVerified(configTomlPath, toml, next);
 }
 
 // Render a string as a TOML literal (single-quoted) string. Literal strings do
