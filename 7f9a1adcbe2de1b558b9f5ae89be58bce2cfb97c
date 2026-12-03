@@ -201,6 +201,31 @@
         "On the user's current live `~/.codex/config.toml`, the old code would have deleted `[marketplaces.*]`/`[plugins.*]`/`[mcp_servers.*]` on the next `origin enable`; confirm the new build is what they run"
       ],
       "promptTextWithheld": true
+    },
+    {
+      "sessionId": "bdae3346-470d-4fd7-9849-b524ca3c807a",
+      "agentSlug": "claude-code",
+      "model": "claude",
+      "startedAt": "2026-12-01T22:00:16.213Z",
+      "endedAt": "2026-12-03T20:41:53.662Z",
+      "branch": "fix/codex-config-toml-duplicate-key",
+      "summary": "Done. PR [opsworks-co/origin-cli#28](https://github.com/opsworks-co/origin-cli/pull/28) is updated and mergeable/clean. ## Summary The first push was based on a local `main` that turned out to be 82 commits stale, so I rebased onto current upstream and re-implemented the fix against the restructured Codex subsystem. The branch now has one clean commit (`b60bae8`) and the conflict is gone. What landed: - `src/codex-config.ts` (new): surgical, by-key config.toml editing — `stripOrig...",
+      "filesChanged": [
+        "package.json",
+        "pnpm-lock.yaml",
+        "src/__tests__/codex-config.test.ts",
+        "src/build-info.ts",
+        "src/codex-config.ts",
+        "src/commands/disable.ts",
+        "src/commands/enable.ts",
+        "package-lock.json",
+        "src/mcp/install.ts"
+      ],
+      "promptCount": 3,
+      "linesAdded": 0,
+      "linesRemoved": 0,
+      "openTodos": [],
+      "promptTextWithheld": true
     }
   ],
   "commits": [],
